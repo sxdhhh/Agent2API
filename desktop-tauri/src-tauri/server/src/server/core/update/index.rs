@@ -52,12 +52,18 @@ impl AppIndex {
 }
 
 pub fn cached() -> AppIndex {
-    task_state::read(TRUSTED_KEY).ok().and_then(|state| state.value)
-        .and_then(|value| serde_json::from_value(value).ok())
-        // 缓存里可能是上游的仓库名（旧版本写进去的）—— 那不是我们的发布仓库，
-        // 一律回落默认，避免升级后还按上游仓库查更新
-        .filter(|index| index.repo == super::version::DEFAULT_REPO)
-        .unwrap_or_default()
+    // 缓存里可能是上游的仓库名（旧版本写进去的）—— 那不是我们的发布仓库，
+    // 一律回落默认，避免升级后还按上游仓库查更新
+    let parsed: AppIndex = task_state::read(TRUSTED_KEY)
+        .ok()
+        .and_then(|state| state.value)
+        .and_then(|value| serde_json::from_value::<AppIndex>(value).ok())
+        .unwrap_or_default();
+    if parsed.repo == super::version::DEFAULT_REPO {
+        parsed
+    } else {
+        AppIndex::default()
+    }
 }
 
 /// 读本 fork 的发布策略。

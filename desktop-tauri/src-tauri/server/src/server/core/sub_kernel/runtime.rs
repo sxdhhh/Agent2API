@@ -451,7 +451,7 @@ fn build_config(
         // `providers/sub_<id>.yaml`。不让内核直连 http provider 的原因：
         // mihomo 的 http provider 只认 Clash YAML，其余格式整个 provider 解析
         // 失败、一个节点都进不来。
-        json!({
+        let entry = json!({
             "type": "file",
             "path": format!("providers/sub_{}.yaml", provider.id),
             "health-check": {
@@ -459,7 +459,7 @@ fn build_config(
                 "url": "https://www.gstatic.com/generate_204",
                 "interval": 1800,
             },
-        })
+        });
         proxy_providers.insert(format!("sub_{}", provider.id), entry);
     }
     // 全量内联：defs 里有的节点全部进顶层（测试组要能切到任何一条）。
