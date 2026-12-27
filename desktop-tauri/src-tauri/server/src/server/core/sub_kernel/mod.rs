@@ -70,6 +70,18 @@ pub fn default_kernel_dir() -> PathBuf {
 /// 会让内核功能整个不可用，而「手改配置写了个相对路径」最多是配置不规范。
 /// 目录本身未必存在 —— 下载时才 `create_dir_all`（改目录后第一次下载就建好）。
 pub fn kernel_dir() -> PathBuf {
+    // 1) 环境变量 `AGENT2API_KERNEL_DIR`（容器镜像把 mihomo 预装在这个目录里，
+    //    这样容器不需要在运行时去 GitHub 下载内核 —— 内网 / 被墙的部署也能用）
+    if let Ok(raw) = std::env::var("AGENT2API_KERNEL_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_absolute() {
+                return path;
+            }
+        }
+    }
+    // 2) 配置里的 `kernelDir`（面板可改）
     crate::server::config::kernel_dir_raw()
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

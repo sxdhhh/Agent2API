@@ -137,6 +137,59 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/*
 
+# ── 代理内核（mihomo）预装 ───────────────────────────────────
+# 订阅节点由 mihomo 把 vless / vmess / hysteria2 / anytls 等协议翻成 localhost
+# 的 mixed 端口。桌面端是「用户点下载内核」时从 GitHub 取；容器里没有那个交互
+# 窗口，也不该在运行时依赖 GitHub 可达 —— 所以**镜像构建期**就把内核装好，
+# 预装到 `/opt/agent2api/kernel-seed`（镜像层，只读种子），容器**首次启动**时由
+# entrypoint 复制到持久卷 `AGENT2API_KERNEL_DIR`（默认 /data/proxy-kernel）——
+# 内核状态（端口注册表）、provider 缓存都要落在卷上，不能留在镜像层。
+#
+# 目录布局必须是 `layout.rs` 认的版本化形态：
+#   {kernelDir}/versions/<version>/mihomo   ← 二进制（可执行）
+#   {kernelDir}/versions/<version>/.ok      ← 完成标记
+#   {kernelDir}/current                      ← 一行版本号
+# 缺 .ok 或缺 current 指针，`installed()` 都会判成未安装（界面一直显示「未安装」）。
+#
+# 版本与 sha256 与 `sub_kernel/assets.rs` 里的 KERNEL_VERSION / 资产表钉死同值；
+# 升级内核要同时改两处（assets.rs 与这里）。
+ARG TARGETARCH
+ARG MIHOMO_VERSION=v1.19.32
+RUN set -eu; \
+    arch="$TARGETARCH"; \
+    case "$arch" in \
+      amd64) asset="mihomo-linux-amd64-${MIHOMO_VERSION}.gz"; sha="8451100836c9eda194331c2babfad490b2faf30cebc1a04b0e76fd8ac2d35d10" ;; \
+      arm64) asset="mihomo-linux-arm64-${MIHOMO_VERSION}.gz"; sha="9dd862e28b46ff7d775f169cceebc28deccaa0a9e804237d421cd2571e0caba0" ;; \
+      *) echo "不支持的架构: $arch" >&2; exit 1 ;; \
+    esac; \
+    tmp="$(mktemp -d)"; \
+    url="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${asset}"; \
+    curl -fsSL --retry 3 -o "$tmp/$asset" "$url"; \
+    got="$(sha256sum "$tmp/$asset" | awk '{print $1}')"; \
+    if [ "$got" != "$sha" ]; then echo "mihomo 校验失败: $got != $sha" >&2; exit 1; fi; \
+    seed="/opt/agent2api/kernel-seed"; \
+    dir="$seed/versions/${MIHOMO_VERSION}"; \
+    mkdir -p "$dir" "$seed/providers"; \
+    gzip -dc "$tmp/$asset" > "$dir/mihomo"; \
+    chmod +x "$dir/mihomo"; \
+    : > "$dir/.ok"; \
+    printf '%s\n' "${MIHOMO_VERSION}" > "$seed/current"; \
+    rm -rf "$tmp"; \
+    "$dir/mihomo" -v | head -2; \
+    printf '%s\n' '#!/bin/sh' \
+      '# 首次启动：把镜像里预装的 mihomo 种子铺到内核目录（持久卷）。' \
+      '# 已有 current 指针就不动 —— 用户自己下载/升级过的内核优先。' \
+      'set -e' \
+      'seed=/opt/agent2api/kernel-seed' \
+      'target="${AGENT2API_KERNEL_DIR:-/data/proxy-kernel}"' \
+      'if [ ! -e "$target/current" ] && [ -d "$seed" ]; then' \
+      '  mkdir -p "$target"' \
+      '  cp -a "$seed/." "$target/"' \
+      'fi' \
+      'exec /usr/local/bin/agent2api-server "$@"' \
+      > /usr/local/bin/agent2api-entrypoint.sh; \
+    chmod +x /usr/local/bin/agent2api-entrypoint.sh
+
 COPY --from=builder /build/agent2api-server /usr/local/bin/agent2api-server
 COPY desktop-tauri/ui /app/ui
 COPY LICENSE /app/LICENSE
@@ -163,6 +216,7 @@ ENV AGENT2API_HOST=0.0.0.0 \
     AGENT2API_UI_DIR=/app/ui \
     AGENT2API_CAPTCHA_ENABLED=1 \
     AGENT2API_SELF_UPDATE=1 \
+    AGENT2API_KERNEL_DIR=/data/proxy-kernel \
     TZ=Asia/Shanghai
 VOLUME ["/data"]
 EXPOSE 3065
@@ -173,4 +227,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     else \
         curl --noproxy '*' -fsS "http://127.0.0.1:${AGENT2API_PROXY_PORT:-3065}/health"; \
     fi
-ENTRYPOINT ["/usr/local/bin/agent2api-server"]
+ENTRYPOINT ["/usr/local/bin/agent2api-entrypoint.sh"]
