@@ -126,6 +126,11 @@ jobs:
     runs-on: macos-15-intel
     strategy:
       fail-fast: false
+      # 两个架构**串行**（max-parallel: 1）。曾让它们并行争同一块 Intel 池：
+      # GitHub 只会给其中一台机器，另一台等不到就被判 cancelled
+      # （"The job was not acquired by Runner of type hosted"），
+      # 于是 universal dmg 永远缺一半。串行虽然多花 20 分钟，但两台都能落地。
+      max-parallel: 1
       matrix:
         include:
           - arch: arm64
