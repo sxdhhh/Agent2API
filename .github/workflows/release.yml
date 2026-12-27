@@ -123,7 +123,7 @@ jobs:
     name: macos-build (${{ matrix.arch }})
     needs: [plan]
     if: ${{ needs.plan.outputs.macos == 'true' }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     strategy:
       fail-fast: false
       # 两个架构**串行**（max-parallel: 1）。曾让它们并行争同一块 Intel 池：
@@ -170,7 +170,7 @@ jobs:
     name: macos-universal
     needs: [plan, macos-build]
     if: ${{ always() && needs.plan.outputs.macos == 'true' && needs.macos-build.result == 'success' }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - name: 安装 Node
