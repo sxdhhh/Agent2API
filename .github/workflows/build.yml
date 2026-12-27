@@ -111,7 +111,7 @@ on:
 
 permissions:
   contents: read
-  actions: read
+  actions: write
 
 jobs:
   dispatch:
@@ -162,13 +162,22 @@ jobs:
           TARGET_SHA: ${{ steps.meta.outputs.sha }}
         run: node scripts/release-gate.mjs --repo "$GITHUB_REPOSITORY" --sha "$TARGET_SHA"
 
-      - name: 派发到构建仓库
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.BUILDER_DISPATCH_TOKEN }}
-          repository: Agent2Builder/agent2api-releases
-          event-type: release
-          client-payload: '{"ref": "${{ steps.meta.outputs.ref }}", "version": "${{ steps.meta.outputs.version }}"}'
+      # 门禁通过后触发本仓库的 release.yml 做全平台构建与发布。
+      # （上游是派发到独立的构建账号仓库；本 fork 没有那个账号，所以在自己
+      # 仓库里跑同一套八个平台的构建，产物形态与官方逐字一致。）
+      - name: 触发本仓库发布工作流
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh workflow run release.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "${{ steps.meta.outputs.ref }}" \
+            -f ref="${{ steps.meta.outputs.ref }}" \
+            -f targets=all \
+            -f publish=true
+          echo "构建在 https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
 
       - name: 提示去哪看进度
-        run: echo "构建在 https://github.com/Agent2Builder/agent2api-releases/actions"
+        run: echo "构建在 https://github.com/${{ github.repository }}/actions/workflows/release.yml"

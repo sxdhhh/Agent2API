@@ -1,0 +1,717 @@
+name: Release
+
+# 构建全部平台安装包并发布 GitHub Release（与上游官方版本的附件形态一致）。
+#
+# 与上游的差别：上游把构建拆到了独立的构建账号仓库
+# （Agent2Builder/agent2api-releases），由源码仓派发；本 fork 没有那个账号，
+# 于是在**本仓库内**直接完成：构建 → 收集附件 → 建 Release。
+#
+# 产物（正式版 14 份，含手机端；beta 同样 14 份）：
+#   Agent2API-<版本>.apk / .apk.sha256
+#   Agent2API-<版本>.ipa / .ipa.sha256
+#   agent2api-server-linux-amd64.tar.gz / .sha256
+#   agent2api-server-linux-arm64.tar.gz / .sha256
+#   agent2api-server-windows-amd64.zip / .sha256
+#   Agent2API_<版本>_amd64.AppImage
+#   Agent2API_<版本>_amd64.deb
+#   Agent2API_<版本>_universal.dmg
+#   Agent2API_<版本>_x64-setup.exe
+#
+# 另有一个 docker job：把镜像推到本仓库的 GHCR（ghcr.io/sxdhhh/agent2api），
+# 多架构（amd64 / arm64），正式版与 beta 的标签分开。
+
+on:
+  # 只由 build.yml 在门禁通过后派发（workflow_dispatch），不再监听 tag push ——
+  # 否则推一个 tag 会同时跑 build.yml 与 release.yml 两套，浪费 runner。
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'git ref（tag 或分支）'
+        required: true
+        type: string
+      targets:
+        description: '构建平台：all 全部，或逗号组合（macos / windows / linux-desktop / linux-server / windows-server / android / ios / docker）'
+        required: false
+        default: 'all'
+        type: string
+      publish:
+        description: '是否在构建完成后创建 GitHub Release（默认 true）'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+  SOURCE_REPO: ${{ github.repository }}
+  REF: ${{ github.event.inputs.ref }}
+
+jobs:
+  plan:
+    name: 解析构建平台清单
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.resolve.outputs.macos }}
+      windows: ${{ steps.resolve.outputs.windows }}
+      linux_desktop: ${{ steps.resolve.outputs.linux_desktop }}
+      linux_server: ${{ steps.resolve.outputs.linux_server }}
+      windows_server: ${{ steps.resolve.outputs.windows_server }}
+      android: ${{ steps.resolve.outputs.android }}
+      ios: ${{ steps.resolve.outputs.ios }}
+      docker: ${{ steps.resolve.outputs.docker }}
+      publish: ${{ steps.resolve.outputs.publish }}
+    steps:
+      - name: 校验并展开构建目标
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_TARGETS: ${{ github.event.inputs.targets || 'all' }}
+          RAW_PUBLISH: ${{ github.event.inputs.publish || 'true' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          raw = os.environ.get("RAW_TARGETS", "all").strip() or "all"
+          publish = os.environ.get("RAW_PUBLISH", "true").strip().lower()
+          flags = {
+              "macos": False,
+              "windows": False,
+              "linux_desktop": False,
+              "linux_server": False,
+              "windows_server": False,
+              "android": False,
+              "ios": False,
+              "docker": False,
+              "publish": publish not in ("false", "0", "no", ""),
+          }
+          tokens = [t.strip().lower() for t in re.split(r"[\s,]+", raw) if t.strip()]
+          if not tokens or "all" in tokens:
+              for k in ("macos", "windows", "linux_desktop", "linux_server", "windows_server", "android", "ios", "docker"):
+                  flags[k] = True
+          else:
+              allowed = {
+                  "macos", "windows", "linux-desktop", "linux-server",
+                  "windows-server", "android", "ios", "docker",
+              }
+              unknown = [t for t in tokens if t not in allowed]
+              if unknown:
+                  print(f"::error::targets 包含未识别平台：{', '.join(unknown)}", file=sys.stderr)
+                  sys.exit(1)
+              for key, name in [
+                  ("macos", "macos"),
+                  ("windows", "windows"),
+                  ("linux-desktop", "linux_desktop"),
+                  ("linux-server", "linux_server"),
+                  ("windows-server", "windows_server"),
+                  ("android", "android"),
+                  ("ios", "ios"),
+                  ("docker", "docker"),
+              ]:
+                  if key in tokens:
+                      flags[name] = True
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for k, v in flags.items():
+                  out.write(f"{k}={'true' if v else 'false'}\n")
+          print("本次构建目标：" + ", ".join(k for k, v in flags.items() if v))
+          PY
+
+  # ── macOS（双架构并行编译 → lipo 合并 → universal dmg）────────
+  macos-build:
+    name: macos-build (${{ matrix.arch }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.macos == 'true' }}
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+          key: intel-${{ matrix.target }}
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+      - name: 编译 macOS 可执行文件（${{ matrix.arch }}）
+        run: npm --prefix desktop-tauri run build -- --no-bundle --target ${{ matrix.target }}
+      - name: 上传单架构可执行文件
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-bin-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/agent2api
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    name: macos-universal
+    needs: [plan, macos-build]
+    if: ${{ always() && needs.plan.outputs.macos == 'true' && needs.macos-build.result == 'success' }}
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+          key: intel-universal
+      - name: 下载双架构二进制
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-bin-arm64
+          path: macos-bins/arm64
+      - name: 下载 x64 二进制
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-bin-x64
+          path: macos-bins/x64
+      - name: 合并为 universal 二进制
+        run: |
+          set -euo pipefail
+          mkdir -p target/universal-apple-darwin/release
+          lipo -create \
+            -output target/universal-apple-darwin/release/agent2api \
+            macos-bins/arm64/agent2api \
+            macos-bins/x64/agent2api
+          chmod +x target/universal-apple-darwin/release/agent2api
+          lipo -info target/universal-apple-darwin/release/agent2api
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+      - name: 打包 macOS 通用安装包
+        working-directory: desktop-tauri
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          BUNDLE_ARGS=(--target universal-apple-darwin --ci)
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "检测到正式 Apple 证书，执行 Developer ID 签名与公证"
+            if [ -f "src-tauri/Entitlements.plist" ]; then
+              BUNDLE_ARGS+=(--config '{"bundle":{"macOS":{"hardenedRuntime":true,"entitlements":"Entitlements.plist"}}}')
+            fi
+          elif [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ "${APPLE_SIGNING_IDENTITY}" != "-" ]; then
+            if [ -f "src-tauri/Entitlements.plist" ]; then
+              BUNDLE_ARGS+=(--config '{"bundle":{"macOS":{"hardenedRuntime":true,"entitlements":"Entitlements.plist"}}}')
+            fi
+          else
+            echo "未配置 Apple 证书，执行 ad-hoc 签名打包"
+            BUNDLE_ARGS+=(--config '{"bundle":{"macOS":{"signingIdentity":"-","hardenedRuntime":false}}}')
+          fi
+          ./node_modules/.bin/tauri bundle "${BUNDLE_ARGS[@]}"
+      - name: 校验 macOS 签名
+        run: |
+          set -euo pipefail
+          APP_PATH="target/universal-apple-darwin/release/bundle/macos/Agent2API.app"
+          test -d "${APP_PATH}"
+          codesign -dv --verbose=2 "${APP_PATH}"
+          codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-universal
+          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  # ── Windows 桌面端（NSIS exe）───────────────────────────────
+  windows:
+    name: windows-nsis
+    needs: [plan]
+    if: ${{ needs.plan.outputs.windows == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+      - name: 构建 Windows 安装包
+        run: npm --prefix desktop-tauri run build
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-nsis
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+  # ── Linux 桌面端（deb + AppImage）───────────────────────────
+  linux-desktop:
+    name: linux-desktop
+    needs: [plan]
+    if: ${{ needs.plan.outputs.linux_desktop == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+      - name: 安装 Linux 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf build-essential
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+      - name: 构建 Linux 桌面端安装包
+        run: npm --prefix desktop-tauri run build -- --config src-tauri/tauri.linux.conf.json
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-desktop
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+
+  # ── Linux 服务端包（容器内一键更新的 Release 资产）──────────
+  linux-server:
+    name: linux-server (${{ matrix.arch }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.linux_server == 'true' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+      - name: 设置 buildx
+        uses: docker/setup-buildx-action@v4
+      - name: 构建服务端包
+        run: |
+          docker buildx build \
+            --platform linux/${{ matrix.arch }} \
+            --target bundle \
+            --output type=local,dest=out \
+            .
+      - name: 打包并生成校验和
+        run: |
+          name="agent2api-server-linux-${{ matrix.arch }}.tar.gz"
+          mkdir -p dist stage
+          rm -rf stage/pkg
+          mkdir -p stage/pkg
+          cp -r out/bundle/agent2api-server out/bundle/ui stage/pkg/
+          cp packaging/linux/install.sh \
+             packaging/linux/agent2api.service \
+             packaging/linux/agent2api.env.example stage/pkg/
+          tar -C stage/pkg -czf "dist/$name" agent2api-server ui \
+            install.sh agent2api.service agent2api.env.example
+          ( cd dist && sha256sum "$name" > "$name.sha256" )
+          cat "dist/$name.sha256"
+          ls -lh dist
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-server-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  # ── Windows 服务端包（zip）───────────────────────────────────
+  windows-server:
+    name: windows-server-amd64
+    needs: [plan]
+    if: ${{ needs.plan.outputs.windows_server == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+      - name: 构建服务端
+        working-directory: desktop-tauri/src-tauri
+        run: cargo build --release -p agent2api-server --bin agent2api-server
+      - name: 打包
+        shell: pwsh
+        run: |
+          $name = "agent2api-server-windows-amd64"
+          $stage = "stage/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/agent2api-server.exe" "$stage/"
+          Copy-Item -Recurse "desktop-tauri/ui" "$stage/ui"
+          Copy-Item "packaging/windows/install-service.ps1" "$stage/"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip" -Force
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+          Get-ChildItem dist | Format-Table Name, Length
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-server-amd64
+          path: dist/*
+          if-no-files-found: error
+
+  # ── Android APK（Capacitor + 签名）──────────────────────────
+  android:
+    name: android-apk
+    needs: [plan]
+    if: ${{ needs.plan.outputs.android == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/mobile/package-lock.json
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: 设置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v6
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/mobile ci
+      - name: 还原 APK 签名密钥
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$ANDROID_KEYSTORE_BASE64" ]   || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ]         || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ]      || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::缺少 secret:$missing"
+            exit 1
+          fi
+          cd desktop-tauri/mobile/android
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > agent2api-release.jks
+          printf 'storeFile=../agent2api-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD" \
+            > keystore.properties
+          ls -l agent2api-release.jks
+      - name: 构建 APK
+        run: |
+          cd desktop-tauri/mobile/android
+          sed -i '/^org\.gradle\.java\.home=/d' gradle.properties
+          sed -i 's|^distributionUrl=.*|distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip|' \
+            gradle/wrapper/gradle-wrapper.properties
+          chmod +x gradlew
+          cd ..
+          npm run build:apk
+          cd android
+          ./gradlew assembleRelease --no-daemon
+      - name: 打包并生成校验和
+        run: |
+          version="$(node -p "require('./desktop-tauri/mobile/package.json').version")"
+          src="desktop-tauri/mobile/android/app/build/outputs/apk/release/app-release.apk"
+          [ -f "$src" ] || { echo "::error::没有产出 $src"; exit 1; }
+          mkdir -p dist
+          cp "$src" "dist/Agent2API-$version.apk"
+          ( cd dist && sha256sum "Agent2API-$version.apk" > "Agent2API-$version.apk.sha256" )
+          ls -lh dist
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: dist/*
+          if-no-files-found: error
+
+  # ── iOS IPA（Capacitor）─────────────────────────────────────
+  ios:
+    name: ios-ipa
+    needs: [plan]
+    if: ${{ needs.plan.outputs.ios == 'true' }}
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+      - name: 安装 Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/mobile/package-lock.json
+      - name: 确认 Xcode 版本
+        run: |
+          xcodebuild -version
+          major="$(xcodebuild -version | head -1 | sed -E 's/Xcode ([0-9]+).*/\1/')"
+          if [ "$major" -lt 26 ]; then
+            echo "::error::需要 Xcode 26.0+（Capacitor 8 的要求），当前是 $major"
+            exit 1
+          fi
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/mobile ci
+      - name: 构建 Web 产物并同步到 iOS 工程
+        run: cd desktop-tauri/mobile && npm run build:ios
+      - name: 解析版本号
+        id: version
+        run: |
+          cd desktop-tauri/mobile
+          version="$(node -p "require('./package.json').version")"
+          build="$(node -p "
+            const v = require('./package.json').version.split('-')[0].split('.');
+            String(Number(v[0]) * 10000 + Number(v[1]) * 100 + Number(v[2] || 0));
+          ")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+      - name: 还原 iOS 签名材料
+        id: signing
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -z "$IOS_CERTIFICATE_BASE64" ] || [ -z "$IOS_CERTIFICATE_PASSWORD" ] \
+             || [ -z "$IOS_PROVISIONING_PROFILE" ] || [ -z "$IOS_TEAM_ID" ]; then
+            echo "::notice::未配置 iOS 签名 secret，产出未签名 IPA"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          security create-keychain -p "" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "" "$KEYCHAIN"
+          echo "$IOS_CERTIFICATE_BASE64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$IOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$IOS_PROVISIONING_PROFILE" | base64 -d \
+            > "$HOME/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - name: 构建未签名 Archive
+        run: |
+          cd desktop-tauri/mobile/ios/App
+          xcodebuild \
+            -project App.xcodeproj -scheme App -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive
+          app="$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app"
+          [ -d "$app" ] || { echo "::error::Archive 里没有 App.app"; exit 1; }
+      - name: 打包 IPA
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          app="$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app"
+          mkdir -p dist
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>${{ secrets.IOS_TEAM_ID }}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>uploadSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+            xcodebuild -exportArchive \
+              -archivePath "$RUNNER_TEMP/App.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$RUNNER_TEMP/export"
+            src="$(find "$RUNNER_TEMP/export" -maxdepth 1 -name '*.ipa' | head -1)"
+            [ -n "$src" ] || { echo "::error::导出目录里没有 .ipa"; exit 1; }
+            cp "$src" "dist/Agent2API-$version.ipa"
+          else
+            mkdir -p "$RUNNER_TEMP/Payload"
+            cp -R "$app" "$RUNNER_TEMP/Payload/"
+            ( cd "$RUNNER_TEMP" && zip -qry "$GITHUB_WORKSPACE/dist/Agent2API-$version.ipa" Payload )
+          fi
+          ( cd dist && shasum -a 256 "Agent2API-$version.ipa" > "Agent2API-$version.ipa.sha256" )
+          ls -lh dist
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-ipa
+          path: dist/*
+          if-no-files-found: error
+
+  # ── 收集附件 → 建 GitHub Release ─────────────────────────────
+  release:
+    name: publish-release
+    needs: [plan, macos, windows, linux-desktop, linux-server, windows-server, android, ios]
+    if: >-
+      always() && needs.plan.result == 'success'
+      && needs.plan.outputs.publish == 'true'
+      && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 下载各平台产物
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: '{windows-nsis,macos-universal,linux-desktop,linux-server-amd64,linux-server-arm64,windows-server-amd64,android-apk,ios-ipa}'
+      - name: 清点附件并校验 sha256
+        id: assets
+        run: bash scripts/release-collect-assets.sh dist
+      - name: 取发布正文
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 正文来源按优先级：
+          #   ① docs/release-notes/<版本>.md（仓库规范里的发布说明草稿）
+          #   ② 发布 ref 的提交信息（上游约定：提交信息即 release notes）
+          version="${{ steps.assets.outputs.version }}"
+          if [ -f "docs/release-notes/${version}.md" ]; then
+            cp "docs/release-notes/${version}.md" /tmp/release-notes.md
+            echo "正文取自 docs/release-notes/${version}.md"
+          else
+            ref="${{ env.REF }}"
+            git fetch --depth=1 origin "$ref" 2>/dev/null || true
+            git log -1 --format=%B FETCH_HEAD > /tmp/release-notes.md 2>/dev/null \
+              || git log -1 --format=%B > /tmp/release-notes.md
+            if [ -z "$(printf '%s' "$(cat /tmp/release-notes.md)" | tr -d '[:space:]')" ]; then
+              printf 'Agent2API %s' "$version" > /tmp/release-notes.md
+            fi
+            echo "正文取自提交信息"
+          fi
+          echo "notes_len=$(wc -c < /tmp/release-notes.md)" >> "$GITHUB_OUTPUT"
+      - name: 创建 / 更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.assets.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "${{ steps.assets.outputs.version }}" in
+            *-*) prerelease=1 ;;
+            *)   prerelease=0 ;;
+          esac
+          # 已存在的 release 走「补齐附件 + 只在正文为空时补正文」而不是重建：
+          # 不覆盖手工改过的发布说明。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，补齐附件"
+            gh release upload "$TAG" dist/release-assets/* --clobber
+            if [ -z "$(gh release view "$TAG" --json body --jq .body)" ]; then
+              gh release edit "$TAG" --notes-file /tmp/release-notes.md
+            fi
+          elif [ "$prerelease" = "1" ]; then
+            gh release create "$TAG" dist/release-assets/* \
+              --title "$TAG" --notes-file /tmp/release-notes.md --prerelease
+          else
+            gh release create "$TAG" dist/release-assets/* \
+              --title "$TAG" --notes-file /tmp/release-notes.md
+          fi
+          gh release view "$TAG" --json name,tagName,assets,isPrerelease \
+            --jq '{name, tag: .tagName, prerelease: .isPrerelease, assets: (.assets | length)}'
+
+  # ── Docker 多架构镜像 → GHCR ────────────────────────────────
+  docker:
+    name: docker-image
+    needs: [plan]
+    if: ${{ needs.plan.outputs.docker == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: 设置 QEMU（arm64 模拟）
+        uses: docker/setup-qemu-action@v3
+      - name: 设置 buildx
+        uses: docker/setup-buildx-action@v4
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 解析镜像标签
+        id: meta
+        run: |
+          set -euo pipefail
+          # 版本号取 tag / 分支 → 与镜像标签分离（beta 打 -beta 后缀）
+          version="$(node -p "require('./package.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: 构建并推送多架构镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.IMAGE }}:${{ steps.meta.outputs.version }}
+            ${{ contains(steps.meta.outputs.version, '-') && format('{0}:beta', steps.meta.outputs.IMAGE) || format('{0}:latest', steps.meta.outputs.IMAGE) }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
