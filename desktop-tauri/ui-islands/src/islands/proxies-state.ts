@@ -64,7 +64,10 @@ export type ProxyTestResult = {
 
 export type ProxySettings = {
   testUrl?: string
-  defaults?: { testUrl?: string }
+  /** 订阅节点本地监听端口范围的起点 / 终点（内核按它分配端口） */
+  listenerPortBase?: number
+  listenerPortEnd?: number
+  defaults?: { testUrl?: string; listenerPortBase?: number; listenerPortEnd?: number }
 }
 
 /* ─── 桥（只声明本页用到的成员；不 declare global，理由见 accounts-shared）─── */
