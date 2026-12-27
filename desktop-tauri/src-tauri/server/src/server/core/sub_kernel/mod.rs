@@ -43,8 +43,12 @@ use crate::server::logging;
 
 pub mod assets;
 pub mod download;
+/// 订阅拉取（网关自己拉 → 归一成只含节点的 Clash YAML → 落 provider 缓存）
+pub mod fetch;
 pub mod import;
 pub mod layout;
+/// 订阅内容归一化（Clash YAML / sing-box JSON / base64 / 节点分享链接）
+pub mod normalize;
 pub mod runtime;
 pub mod zip;
 

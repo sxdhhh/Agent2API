@@ -445,33 +445,21 @@ fn build_config(
 ) -> Result<String, String> {
     let mut proxy_providers = Map::new();
     for provider in providers {
-        // 本地文件订阅（content 非空）用 file provider：path 就是统一缓存位，
-        // 内容由 run_restart 每次重启前从订阅存储写过去。没有 url、也没有
-        // interval —— 文件即真相，「定时拉取」对它没有意义。health-check 照常
-        // （file provider 同样支持，测试口 / 延迟检测靠它）。
-        let entry = if provider.content.is_empty() {
-            json!({
-                "type": "http",
-                "url": provider.url,
-                "interval": 86400,
-                "path": format!("providers/sub_{}.yaml", provider.id),
-                "health-check": {
-                    "enable": true,
-                    "url": "https://www.gstatic.com/generate_204",
-                    "interval": 1800,
-                },
-            })
-        } else {
-            json!({
-                "type": "file",
-                "path": format!("providers/sub_{}.yaml", provider.id),
-                "health-check": {
-                    "enable": true,
-                    "url": "https://www.gstatic.com/generate_204",
-                    "interval": 1800,
-                },
-            })
-        };
+        // **一律 file provider**：订阅内容由网关自己拉取并归一化
+        // （`fetch::refresh_provider`——Clash YAML / sing-box JSON / base64 /
+        // 节点分享链接都能认，且只留节点、丢规则），落在统一缓存位
+        // `providers/sub_<id>.yaml`。不让内核直连 http provider 的原因：
+        // mihomo 的 http provider 只认 Clash YAML，其余格式整个 provider 解析
+        // 失败、一个节点都进不来。
+        json!({
+            "type": "file",
+            "path": format!("providers/sub_{}.yaml", provider.id),
+            "health-check": {
+                "enable": true,
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": 1800,
+            },
+        })
         proxy_providers.insert(format!("sub_{}", provider.id), entry);
     }
     // 全量内联：defs 里有的节点全部进顶层（测试组要能切到任何一条）。
@@ -630,6 +618,16 @@ pub async fn run_restart(providers: &[ProviderInput]) -> Result<(), String> {
     //    准写一遍全对齐。必须落在读节点 / 定义（②）之前，首轮启动就能带上节点。
     for provider in providers {
         if provider.content.is_empty() {
+            // http 订阅：网关自己拉（异步、并发），归一成只含节点的 YAML 落缓存。
+            // 拉取失败时**保留旧缓存**（`refresh_provider` 只在成功时覆盖文件），
+            // 订阅源临时抽风不该把正在用的节点全摘掉。
+            let _ = crate::server::core::sub_kernel::fetch::refresh_provider(
+                &dir,
+                &provider.id,
+                &provider.name,
+                &provider.url,
+            )
+            .await;
             continue;
         }
         let path = dir
@@ -894,6 +892,48 @@ pub async fn stop_kernel() {
 /// 强制刷新一条订阅的内容：控制器 PUT（provider 强制拉取）→ 轮询节点 →
 /// 集合变了才重建配置 + 重启（端口注册表保持稳定）。
 pub async fn run_refresh(sub_id: &str, providers: &[ProviderInput]) -> Result<(), String> {
+    let provider = providers
+        .iter()
+        .find(|provider| provider.id == sub_id)
+        .ok_or_else(|| "订阅不存在".to_string())?;
+
+    // ── http 订阅：网关自己重新拉（归一化 → 落缓存），再整份重建配置 ──
+    // 内核那边是 file provider（见 build_config），控制器的 PUT 对它没有意义，
+    // 所以「立即更新」走这条：拉 → 写 `providers/sub_<id>.yaml` → run_restart。
+    // 不走下面的「内核必须先在跑」前置检查：内核没装 / 没跑时刷新订阅照样该
+    // 生效（拉下来落盘，等启动内核就有节点）。
+    if provider.content.is_empty() {
+        let dir = crate::server::core::sub_kernel::kernel_dir();
+        crate::server::core::sub_kernel::fetch::refresh_provider(
+            &dir,
+            &provider.id,
+            &provider.name,
+            &provider.url,
+        )
+        .await?;
+        log_line(&format!("🔄 已强制刷新订阅「{}」", provider.name));
+        if crate::server::core::sub_kernel::installed()
+            && !crate::server::core::sub_kernel::is_manually_halted()
+        {
+            run_restart(providers).await?;
+        } else {
+            // 内核没在跑：把拉到的节点直接镜像进池（否则池里看不到新节点）
+            let names = read_provider_nodes(&provider.id);
+            let targets: Vec<NodeTarget> = names
+                .iter()
+                .map(|node| NodeTarget {
+                    provider_id: provider.id.clone(),
+                    sub_name: provider.name.clone(),
+                    node: node.clone(),
+                    port: None,
+                })
+                .collect();
+            sync_nodes_to_pool(&targets);
+            record_provider_sync(&provider.id, &provider.name, names.len());
+        }
+        return Ok(());
+    }
+
     let state = read_state();
     let Some(controller_port) = state.get("controllerPort").and_then(json_u16) else {
         return Err("内核未运行（先启动内核）".to_string());
@@ -904,10 +944,7 @@ pub async fn run_refresh(sub_id: &str, providers: &[ProviderInput]) -> Result<()
     if !controller_alive_port(controller_port) {
         return Err("内核未运行（先启动内核）".to_string());
     }
-    let provider = providers
-        .iter()
-        .find(|provider| provider.id == sub_id)
-        .ok_or_else(|| "订阅不存在".to_string())?;
+
     controller_put(
         controller_port,
         secret,

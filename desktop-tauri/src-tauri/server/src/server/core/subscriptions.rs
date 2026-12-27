@@ -136,30 +136,14 @@ fn valid_url(url: &str) -> Result<(), String> {
 /// `proxies` 列表 / 列表为空 → provider 里 0 个节点；节点缺 name 或重名 →
 /// 整个 provider 加载失败（mihomo 对 provider 内的节点名有唯一性要求）。
 fn validate_local_content(content: &str) -> Result<usize, String> {
-    let parsed: serde_yaml::Value = serde_yaml::from_str(content)
-        .map_err(|error| format!("YAML 解析失败: {error}"))?;
-    let Some(items) = parsed
-        .get("proxies")
-        .and_then(serde_yaml::Value::as_sequence)
-    else {
-        return Err(
-            "文件里没有找到节点列表（需要 Clash YAML 格式：顶层有非空的 proxies 列表）"
-                .to_string(),
-        );
-    };
-    if items.is_empty() {
-        return Err("文件里的 proxies 列表是空的".to_string());
+    // 统一走归一化层：Clash YAML / sing-box JSON / base64 / 节点分享链接都能认，
+    // 输出的永远是「只含 proxies」的 YAML —— 策略组 / rules / DNS 在这一步丢掉。
+    let canonical = crate::server::core::sub_kernel::normalize::normalize(content)?;
+    let names = crate::server::core::sub_kernel::normalize::node_names(&canonical);
+    if names.is_empty() {
+        return Err("文件里没有可用的节点".to_string());
     }
-    let mut names = std::collections::HashSet::new();
-    for item in items {
-        let Some(name) = item.get("name").and_then(serde_yaml::Value::as_str) else {
-            return Err("有节点缺少 name 字段（mihomo 要求每个节点都有名称）".to_string());
-        };
-        if !names.insert(name.to_string()) {
-            return Err(format!("文件里有重复的节点名「{name}」"));
-        }
-    }
-    Ok(items.len())
+    Ok(names.len())
 }
 
 /// 新条目的 id：`sub_<毫秒>_<8 位随机>`。随机段与 `proxy_pool::new_id` 同一
@@ -211,9 +195,10 @@ fn normalize_item(input: &Value, existing: Option<&Value>) -> Result<Value, Stri
             return Err("请先选择要导入的 YAML 文件".to_string());
         }
         if content.len() > MAX_CONTENT_BYTES {
-            return Err("YAML 文件太大（上限 2MB）".to_string());
+            return Err("订阅文件太大（上限 2MB）".to_string());
         }
-        validate_local_content(&content)?;
+        // 入库前归一化：存下来的是「只含节点」的 YAML，内核只拿它当 file provider
+        let content = crate::server::core::sub_kernel::normalize::normalize(&content)?;
         let mut file_name = clean_string(object.get("fileName"), MAX_FILE_NAME_LENGTH);
         if file_name.is_empty() {
             file_name = existing

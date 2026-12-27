@@ -17,6 +17,9 @@ pub const KV_KEY: &str = "proxyPool";
 pub const RETIRED_HINT: &str = "代理订阅与内置代理内核功能已下线，请在「网络代理」页添加 HTTP / SOCKS5 地址或同步 EasyClash，并重新选择代理";
 
 const CLASH_READONLY_HINT: &str = "该代理来自 EasyClash 同步，请到 EasyClash 中修改名称或端口；本页可启停和测试";
+/// 订阅节点是内核镜像进来的只读条目：名称 / 端口 / 启用都跟随订阅与内核。
+const SUBSCRIPTION_READONLY_HINT: &str =
+    "该节点来自订阅（名称 / 端口 / 启用跟随订阅与内核），请在「订阅管理」修改";
 const CLASH_SYNCING_REMOVE_HINT: &str = "该代理正在与 EasyClash 同步，不能删除（请到 EasyClash 里删；也可在本页关闭启用）";
 
 const MAX_NAME_LENGTH: usize = 60;
@@ -69,6 +72,19 @@ fn is_subscription_item(item: &Value) -> bool {
 
 fn is_supported(item: &Value) -> bool {
     is_manual(item) || is_clash(item) || is_subscription_item(item)
+}
+
+/// 只读镜像（Clash 同步 / 订阅镜像）的判定 —— 整份覆盖与删除按它挡。
+fn is_readonly(item: &Value) -> bool {
+    is_clash(item) || is_subscription_item(item)
+}
+
+fn readonly_hint(item: &Value) -> String {
+    if is_subscription_item(item) {
+        SUBSCRIPTION_READONLY_HINT.to_string()
+    } else {
+        CLASH_READONLY_HINT.to_string()
+    }
 }
 
 pub(crate) fn raw_items() -> Vec<Value> {
@@ -307,6 +323,10 @@ fn is_deletable_with(
     item: &Value,
     snapshot: &crate::server::core::clash::ClashSnapshot,
 ) -> bool {
+    // 订阅节点是镜像条目：删掉也会被下次同步写回来，入口在「订阅管理」
+    if is_subscription_item(item) {
+        return false;
+    }
     !is_clash(item) || !snapshot.contains_listener(&text_of(item, "listenerUid"))
 }
 
@@ -397,8 +417,8 @@ fn writable_index(items: &[Value], id: &str) -> Result<usize, String> {
     if !is_supported(&items[index]) {
         return Err(RETIRED_HINT.to_string());
     }
-    if is_clash(&items[index]) {
-        return Err(CLASH_READONLY_HINT.to_string());
+    if is_readonly(&items[index]) {
+        return Err(readonly_hint(&items[index]));
     }
     Ok(index)
 }
@@ -418,6 +438,8 @@ pub struct EnabledChange {
     pub enabled: bool,
     /// 条目来源（manual / clash / subscription）
     pub source: String,
+    /// 变更前这条是否真有本机监听端口（只有订阅节点有；关闭流程的判据）
+    pub had_port: bool,
 }
 
 pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
@@ -425,15 +447,22 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
     let mut items = read_items();
     let index = supported_index(&items, id)?;
     let name = display_name(&items[index], id);
-    let clash = is_clash(&items[index]);
+    let subscription = is_subscription_item(&items[index]);
     let source = text_of(&items[index], "source");
-    if clash && enabled && matches!(items[index].get("enabled"), Some(Value::Bool(false))) {
+    let had_port = subscription && valid_port(items[index].get("port")).is_some();
+    if is_clash(&items[index])
+        && enabled
+        && matches!(items[index].get("enabled"), Some(Value::Bool(false)))
+    {
         return Err("这条在 EasyClash 里是停用的，请到 EasyClash 里打开它".to_string());
     }
+    let readonly_source = is_readonly(&items[index]);
     let Some(object) = items[index].as_object_mut() else {
         return Err("代理条目形状异常".to_string());
     };
-    if clash {
+    if readonly_source {
+        // clash / subscription 的 `enabled` 是来源侧镜像值，本地只改 localDisabled：
+        // 开 = 把键删掉（缺键本来就按未禁用算），关 = 写 true
         if enabled {
             object.remove("localDisabled");
         } else {
@@ -445,7 +474,7 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
     object.insert("updatedAt".to_string(), Value::from(logging::now_ms()));
     write_items(&items)?;
     logging::log("[Proxies]", &format!("{}代理「{name}」", if enabled { "✅ 启用" } else { "⏸️ 禁用" }));
-    Ok(EnabledChange { name, enabled, source })
+    Ok(EnabledChange { name, enabled, source, had_port })
 }
 
 fn removable_index_with(
@@ -454,6 +483,9 @@ fn removable_index_with(
     snapshot: &crate::server::core::clash::ClashSnapshot,
 ) -> Result<usize, String> {
     let index = supported_index(items, id)?;
+    if is_subscription_item(&items[index]) {
+        return Err(SUBSCRIPTION_READONLY_HINT.to_string());
+    }
     if is_clash(&items[index]) && !is_deletable_with(&items[index], snapshot) {
         return Err(CLASH_SYNCING_REMOVE_HINT.to_string());
     }

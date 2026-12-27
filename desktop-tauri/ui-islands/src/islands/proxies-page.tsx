@@ -19,6 +19,13 @@ import {
   togglePick, wb, type ProxyPoolItem, type ProxyScope,
 } from './proxies-state'
 import { ProxyDeleteDialog, ProxyModal, ProxySettingsModal, type ProxyDeleteTarget } from './proxies-dialogs'
+// 订阅与内置代理内核（页面上的「订阅管理」入口 + 内核状态条）。
+// 订阅节点由内核镜像进代理池（source: "subscription" 的只读条目），
+// 这张表格里照样能看到它们。
+import { KernelBar, SubscriptionManagerDialog } from './proxies-sub-view'
+import {
+  getSnapshot as getSubSnapshot, loadSection, subscribe as subscribeSubs, subs,
+} from './proxies-sub-state'
 import { COL_CLASS, closeColumnPanel, headerAlign as proxyHeaderAlign, repaintColumnWidths, setupColumns, visibleColumns } from './proxies-columns'
 import { TableFooter, useClientPaging } from './table-shell'
 import { t } from '../i18n'
@@ -36,6 +43,8 @@ function enteredPage(): void {
 
 function ProxiesPage() {
   const snapshot = React.useSyncExternalStore(subscribe, getSnapshot)
+  // 订阅 store（订阅条数 / 内核状态）：仅用于「订阅管理（n）」的计数随 store 更新
+  React.useSyncExternalStore(subscribeSubs, getSubSnapshot)
   const notice = React.useSyncExternalStore(listener => {
     noticeListeners.add(listener)
     return () => { noticeListeners.delete(listener) }
@@ -44,6 +53,7 @@ function ProxiesPage() {
   const [modal, setModal] = React.useState<{ item: ProxyPoolItem | null } | null>(null)
   const [deleteTarget, setDeleteTarget] = React.useState<ProxyDeleteTarget | null>(null)
   const [settingsOpen, setSettingsOpen] = React.useState(false)
+  const [subsOpen, setSubsOpen] = React.useState(false)
   const [filterOpen, setFilterOpen] = React.useState(false)
   const [keyword, setKeyword] = React.useState('')
   const [protocol, setProtocol] = React.useState('all')
@@ -75,6 +85,8 @@ function ProxiesPage() {
   const pageRows = paging.paged ? paging.slice(shown) : shown
 
   React.useEffect(() => { if (notice > 0) setNoticeOpen(true) }, [notice])
+  // 订阅与内核状态：进页读一次（状态条与「订阅管理（n）」的读数靠它）
+  React.useEffect(() => { void loadSection() }, [])
   React.useEffect(() => { paging.goto(1) }, [scope, query, protocol, status])
   React.useLayoutEffect(() => {
     if (!setupColumns(() => forceTick())) {
@@ -321,11 +333,21 @@ function ProxiesPage() {
           <Button variant='outline' disabled={locked} onClick={() => setSettingsOpen(true)}>
             <SlidersIcon />{t('测试设置')}
           </Button>
-          <Button variant='outline' disabled={snapshot.loading || locked} onClick={() => void loadPanel()}>
+          {/* 订阅管理：订阅表的唯一入口。带订阅条数 —— 0 条时只写按钮名，
+              免得出现「订阅管理（0）」这种读数 */}
+          <Button variant='outline' disabled={locked} onClick={() => setSubsOpen(true)}>
+            {subs().length ? t('订阅管理（{n}）', { n: subs().length }) : t('订阅管理')}
+          </Button>
+          <Button variant='outline' disabled={snapshot.loading || locked} onClick={() => { void loadPanel(); void loadSection() }}>
             <RefreshIcon spinning={snapshot.loading} />{snapshot.loading ? t('刷新中…') : t('刷新')}
           </Button>
         </div>
       </CardHeader>
+      {/* 内核状态条：本机内核与节点端口是全局的事（端口用尽也报在这里），
+          不跟着订阅表一起收进弹窗 */}
+      <div className='px-3 pt-3'>
+        <KernelBar showPortRange />
+      </div>
       {selectedCount ? <div className='batch-bar active'>
         <span className='batch-count'>{t('已选')} <b>{selectedCount}</b> {t('个')}</span>
         <div className='batch-actions'>
@@ -384,6 +406,7 @@ function ProxiesPage() {
     </Card>
     {modal ? <ProxyModal item={modal.item} scope={scope} onClose={() => setModal(null)} /> : null}
     {settingsOpen ? <ProxySettingsModal scope={scope} onClose={() => setSettingsOpen(false)} /> : null}
+    {subsOpen ? <SubscriptionManagerDialog onClose={() => setSubsOpen(false)} /> : null}
     {deleteTarget ? <ProxyDeleteDialog target={deleteTarget} scope={scope}
       onClose={() => setDeleteTarget(null)}
       onConfirm={async options => {
@@ -499,7 +522,7 @@ declare global {
 }
 
 window.wbProxiesPanel = {
-  load: () => loadPanel(),
+  load: async () => { await loadPanel(); await loadSection() },
   activate: enteredPage,
   selectScope: (next: ProxyScope) => setScope(next),
   visibleColumns: () => visibleColumns().map(column => ({ key: column.key })),
@@ -515,6 +538,6 @@ function mount(): void {
       <ProxiesPage />
     </IslandErrorBoundary>,
   )
-  if (wb().wbApp?.currentPage === 'proxies') { enteredPage(); void loadPanel() }
+  if (wb().wbApp?.currentPage === 'proxies') { enteredPage(); void loadPanel(); void loadSection() }
 }
 mountOnPage('proxies', PAGE_SELECTOR, mount)

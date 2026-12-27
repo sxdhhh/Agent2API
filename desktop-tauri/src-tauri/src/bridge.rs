@@ -604,6 +604,24 @@ const BRIDGE_JS: &str = r#"
     // POST 是整份表单、非法形状 400 + 一句可读的中文。
     getProxySettings: () => call('GET', '/api/proxies/settings'),
     saveProxySettings: payload => call('POST', '/api/proxies/settings', payload || {}),
+
+    // ── 代理订阅 + 内置代理内核（「网络代理」页的订阅管理与内核状态条）──
+    // 与 web_shim.rs 的同名方法成对存在（教训同上）：契约见 `api::subscriptions`
+    // 的模块头 —— 写操作后端投一条内核命令后立即返回，节点数与运行状态由轮询
+    // kernel 看结果（异步，不是请求内同步做完）。
+    getSubscriptions: () => call('GET', '/api/subscriptions'),
+    addSubscription: payload => call('POST', '/api/subscriptions/add', payload || {}),
+    saveSubscription: payload => call('POST', '/api/subscriptions/save', payload || {}),
+    refreshSubscription: id => call('POST', '/api/subscriptions/refresh', { id: String(id || '') }),
+    removeSubscription: id => call('POST', '/api/subscriptions/remove', { id: String(id || '') }),
+    decodeQrImage: payload => call('POST', '/api/subscriptions/decode-qr', payload || {}),
+    getKernelStatus: () => call('GET', '/api/subscriptions/kernel'),
+    downloadKernel: payload => call('POST', '/api/subscriptions/kernel/download', payload || {}),
+    importKernel: payload => call('POST', '/api/subscriptions/kernel/import', payload || {}),
+    cancelKernelDownload: () => call('POST', '/api/subscriptions/kernel/download/cancel', {}),
+    restartKernel: () => call('POST', '/api/subscriptions/kernel/restart', {}),
+    stopKernel: () => call('POST', '/api/subscriptions/kernel/stop', {}),
+    removeKernel: () => call('POST', '/api/subscriptions/kernel/remove', {}),
     // ── 本机代理池（连接远程服务器时管理当前桌面设备的代理，供本机切号使用）──
     getClientProxyPool: () => call('GET', '/api/client-proxies/pool'),
     createClientProxyPoolItem: payload => call('POST', '/api/client-proxies/pool', payload || {}),
