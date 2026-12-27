@@ -171,6 +171,8 @@ rusqlite = { version = "0.40", features = ["bundled", "backup", "hooks"] }
 # 管理面板登录的密码哈希（AGENT2API_ADMIN_PASSWORD_HASH）：
 # bcrypt 与 htpasswd -nBC 的输出格式互通，生成命令无需额外工具
 bcrypt = "0.15"
+# 订阅区块的二维码导入：纯 Rust QR 解码器（配合已有 image 依赖）
+rqrr = "0.11"
 # 提供商插件包的安装（core/plugin_host/install.rs）：用户拿到的是各平台的 zip，
 # 网关负责解包 + 校验清单 + 落进版本目录。只开 `deflate`（绝大多数打包工具
 # 用的就是它），不引 bzip2 / zstd 那几套压缩后端 —— 插件包是自家脚本产出的，

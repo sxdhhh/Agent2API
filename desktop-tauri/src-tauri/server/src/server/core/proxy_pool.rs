@@ -416,6 +416,8 @@ fn supported_index(items: &[Value], id: &str) -> Result<usize, String> {
 pub struct EnabledChange {
     pub name: String,
     pub enabled: bool,
+    /// 条目来源（manual / clash / subscription）
+    pub source: String,
 }
 
 pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
@@ -424,6 +426,7 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
     let index = supported_index(&items, id)?;
     let name = display_name(&items[index], id);
     let clash = is_clash(&items[index]);
+    let source = text_of(&items[index], "source");
     if clash && enabled && matches!(items[index].get("enabled"), Some(Value::Bool(false))) {
         return Err("这条在 EasyClash 里是停用的，请到 EasyClash 里打开它".to_string());
     }
@@ -442,7 +445,7 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<EnabledChange, String> {
     object.insert("updatedAt".to_string(), Value::from(logging::now_ms()));
     write_items(&items)?;
     logging::log("[Proxies]", &format!("{}代理「{name}」", if enabled { "✅ 启用" } else { "⏸️ 禁用" }));
-    Ok(EnabledChange { name, enabled })
+    Ok(EnabledChange { name, enabled, source })
 }
 
 fn removable_index_with(
@@ -966,7 +969,11 @@ pub fn remove_subscription_orphan(id: &str) -> Result<(Vec<Value>, String), Stri
         return Err(format!("代理「{id}」不存在"));
     };
     if !is_subscription_item(&items[index]) {
-        return Err(readonly_hint(&items[index]));
+        return Err(if is_clash(&items[index]) {
+            CLASH_READONLY_HINT.to_string()
+        } else {
+            "只能删除订阅节点".to_string()
+        });
     }
     let removed = items.remove(index);
     write_items(&items)?;
@@ -1212,9 +1219,7 @@ pub struct TestTarget {
 
 /// 找一条池条目作为测试目标（不存在报错）。
 pub fn test_target(id: &str) -> Result<TestTarget, String> {
-    let Some(item) = find_raw(id) else {
-        return Err(format!("代理「{id}」不存在或已被删除"));
-    };
+    let item = find_raw(id)?;
     Ok(TestTarget {
         name: display_name(&item, id),
         source: text_of(&item, "source"),
@@ -1231,7 +1236,7 @@ pub fn test_target(id: &str) -> Result<TestTarget, String> {
 /// 与内核侧同口径是硬要求：口径不一致就会出现「判定说没有缺口、内核却不建」
 /// 这类谁也解释不清的状态（补建那条链的注释里也写着同一句话）。
 pub fn needs_listener(id: &str, referenced: &std::collections::HashSet<&str>) -> bool {
-    let Some(item) = find_raw(id) else {
+    let Ok(item) = find_raw(id) else {
         return false;
     };
     if !is_subscription_item(&item) || !is_enabled(&item) {
