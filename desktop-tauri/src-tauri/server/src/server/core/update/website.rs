@@ -6,8 +6,61 @@ use crate::server::core::egress;
 
 use super::{client, UpdateError};
 
+/// 官网源（上游）。插件市场 / 社区目录等仍从这里取。
 pub const ORIGIN: &str = "https://agent2api.dev";
 pub const API_BASE: &str = "https://agent2api.dev/api/updates";
+/// ── 本 fork 的软件更新来源（GitHub 自己的仓库）─────────────────────
+/// 网关自身的更新走 `sxdhhh/Agent2API` 的 Release（见 `update::version::DEFAULT_REPO`），
+/// 由仓库自己的 CI 构建发布。这里补上「可信来源」判定，让
+/// `trusted_url` / `api_url` / `download_url` / `parse_installer_url` 认得 GitHub 的
+/// Release API 与资产地址。
+///
+/// **只放行本 fork 仓库**，不是整个 github.com —— 更新链路仍只认自己那一份发布，
+/// 不会被清单里一个外链带走去下任意第三方文件。
+pub const GITHUB_REPO: &str = "sxdhhh/Agent2API";
+/// Release 资产的下载域（GitHub 302 之后的落点域）
+pub const GITHUB_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// 本 fork 自己仓库的 Release **资产**下载地址：
+/// `https://github.com/sxdhhh/Agent2API/releases/download/<tag>/<name>`
+pub fn is_own_release_asset(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.host_str() == Some("github.com")
+            && url.path().starts_with(&format!("/{GITHUB_REPO}/releases/download/"))
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+/// 本 fork 自己仓库的 GitHub Release **API**
+/// （`https://api.github.com/repos/sxdhhh/Agent2API/releases/...`）
+pub fn is_own_release_api(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.host_str() == Some("api.github.com")
+            && url.path().starts_with(&format!("/repos/{GITHUB_REPO}/releases"))
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+/// GitHub 302 之后落到 CDN 域的临时签名链（`objects.githubusercontent.com` /
+/// `release-assets.githubusercontent.com`）。这两个域没有可校验的路径结构，
+/// 只按「域名 + 无凭据 + 无 fragment + 本来就是从我们自己资产地址跳来的」放行 ——
+/// 调用点（`request`）只在本轮跳转的**上一跳是我们自己的资产地址**时才接受它们。
+fn is_github_asset_cdn(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        let host = url.host_str().unwrap_or("");
+        host != "github.com"
+            && GITHUB_DOWNLOAD_HOSTS.contains(&host)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
+}
 pub const PLUGIN_BASE: &str = "https://agent2api.dev/api/plugins";
 pub const CDN_ORIGIN: &str = "https://cdn.agent2api.dev";
 pub const CDN_FEEDS_BASE: &str = "https://cdn.agent2api.dev/agent2api/feeds";
@@ -64,6 +117,12 @@ fn percent_decode_segment(value: &str) -> Option<String> {
 }
 
 pub fn trusted_url(value: &str) -> bool {
+    // 本 fork 自己的 GitHub Release 资产地址与 Release API 算可信来源；
+    // GitHub 的签名 CDN 域只在 `request` 的「从自己的资产地址跳过去」那一跳放行，
+    // 不在这里进入全局白名单（否则任何路径的 objects.githubusercontent.com 都算可信）。
+    if is_own_release_asset(value) || is_own_release_api(value) {
+        return true;
+    }
     url::Url::parse(value).is_ok_and(|url| {
         let origin = url.origin().ascii_serialization();
         let allowed_origin = origin == ORIGIN
@@ -76,6 +135,9 @@ pub fn trusted_url(value: &str) -> bool {
 }
 
 pub fn api_url(value: &str) -> bool {
+    if is_own_release_api(value) {
+        return true;
+    }
     trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
         let origin = url.origin().ascii_serialization();
         if origin == ORIGIN {
@@ -91,6 +153,9 @@ pub fn api_url(value: &str) -> bool {
 }
 
 pub fn download_url(value: &str) -> bool {
+    if is_own_release_asset(value) {
+        return true;
+    }
     trusted_url(value) && url::Url::parse(value).is_ok_and(|url| {
         let origin = url.origin().ascii_serialization();
         let valid_path = if origin == ORIGIN {
@@ -133,8 +198,20 @@ pub fn community_plugins_download_url(value: &str) -> bool {
 pub fn release_page(value: &str) -> String {
     if url::Url::parse(value).is_ok_and(|url| {
         url.origin().ascii_serialization() == ORIGIN && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
-    }) { value.to_string() }
-    else { format!("{ORIGIN}/downloads") }
+    }) {
+        return value.to_string();
+    }
+    // 自己仓库的 Release 页面（`https://github.com/sxdhhh/Agent2API/releases/**`）
+    if url::Url::parse(value).is_ok_and(|url| {
+        url.host_str() == Some("github.com")
+            && url.path().starts_with(&format!("/{GITHUB_REPO}/releases"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    }) {
+        return value.to_string();
+    }
+    format!("{ORIGIN}/downloads")
 }
 
 pub fn plugin_url(value: &str, id: &str, tag: &str, name: &str) -> bool {
@@ -176,6 +253,31 @@ pub fn parse_installer_url(value: &str) -> Option<InstallerTarget> {
         return None;
     }
     let url = url::Url::parse(value).ok()?;
+    // 自己仓库的 GitHub Release 资产：
+    // `https://github.com/<repo>/releases/download/<tag>/<name>`。仓就是本 fork，
+    // tag / name 从 path 里取；`cdn_sha256` 为空 —— 摘要来自 GitHub Release API
+    // 的 `assets[].digest`，不在路径哈希里。
+    if url.host_str() == Some("github.com") {
+        let parts: Vec<String> = decoded_segments(&url)?;
+        let view: Vec<&str> = parts.iter().map(String::as_str).collect();
+        return match view.as_slice() {
+            [owner, repo, "releases", "download", ptag, pname] => {
+                if format!("{owner}/{repo}") != GITHUB_REPO {
+                    return None;
+                }
+                if !valid_path_component(ptag) || !valid_path_component(pname) {
+                    return None;
+                }
+                Some(InstallerTarget {
+                    repository: GITHUB_REPO.to_string(),
+                    tag: (*ptag).to_string(),
+                    name: (*pname).to_string(),
+                    cdn_sha256: None,
+                })
+            }
+            _ => None,
+        };
+    }
     let origin = url.origin().ascii_serialization();
     let parts = decoded_segments(&url)?;
     let (owner, repo, tag, name, cdn_sha256) = if origin == CDN_ORIGIN {
@@ -208,7 +310,12 @@ pub fn parse_installer_url(value: &str) -> Option<InstallerTarget> {
 
 pub fn release_tag_api_url(repository: &str, tag: &str) -> String {
     let encoded_tag: String = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect();
-    format!("{API_BASE}/repos/{repository}/releases/tags/{encoded_tag}")
+    // 软件更新的 Release 查询走 GitHub API（上游那套 `API_BASE/repos/...` 是上游
+    // 自己的转发入口，本 fork 的发布不在那里）。
+    format!(
+        "{}/repos/{repository}/releases/tags/{encoded_tag}",
+        super::version::GITHUB_API_BASE
+    )
 }
 
 pub fn installer_url(value: &str, repository: &str, tag: &str, name: &str) -> bool {
@@ -251,7 +358,14 @@ pub async fn request(
                 let location = response.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok())
                     .ok_or_else(|| UpdateError::new("官网更新跳转缺少地址"))?;
                 let next = target.join(location).map_err(|_| UpdateError::new("官网更新跳转地址无效"))?;
-                if !valid(next.as_str()) { return Err(UpdateError::new("官网更新请求跳转到未允许的地址")); }
+                // 从「自己仓库的资产地址」跳到 GitHub 的签名 CDN 域是 GitHub 的正常行为；
+                // 其它跳转仍按原来的白名单校验（不放宽成任意域名）。
+                let from_own_asset = is_own_release_asset(target.as_str());
+                if !valid(next.as_str())
+                    && !(from_own_asset && is_github_asset_cdn(next.as_str()))
+                {
+                    return Err(UpdateError::new("官网更新请求跳转到未允许的地址"));
+                }
                 target = next;
             }
             Err(UpdateError::new("官网更新跳转次数过多"))

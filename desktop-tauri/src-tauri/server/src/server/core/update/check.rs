@@ -358,28 +358,9 @@ impl UpdateManager {
         let beta = channels.beta;
         let target = required.and_then(|rule| rule["targetVersion"].as_str());
 
-        if let Ok(feed) = super::website::fetch_json(super::website::CDN_RELEASES_URL, REQUEST_TIMEOUT_MS).await {
-            if feed.status.is_success()
-                && feed.value.get("repository").and_then(Value::as_str) == Some(repository.as_str())
-                && feed.value.get("releases").is_some_and(Value::is_array)
-            {
-                let items = &feed.value["releases"];
-                let picked = if let Some(target) = target {
-                    items.as_array().and_then(|list| {
-                        list.iter().find(|item| {
-                            item["draft"] != true
-                                && version::compare_versions(item["tag_name"].as_str().unwrap_or(""), target) == Some(0)
-                        }).cloned()
-                    })
-                } else {
-                    version::pick_listed_release(items, channels).cloned()
-                };
-                if picked.is_some() || required.is_none() {
-                    return Ok(into_fetched_release(picked, repository));
-                }
-            }
-        }
-
+        // 本 fork 的软件更新直接走本仓库的 GitHub Release API（见 `api_base()`）：
+        // 上游那套「官网 CDN 发布清单」是上游自己的发布通道，本 fork 的版本不会
+        // 出现在那里面，读它只会白等一次超时。
         let url = if let Some(target) = target {
             format!("{}/repos/{repository}/releases/tags/v{}", api_base(), target.trim_start_matches(['v', 'V']))
         } else if beta {

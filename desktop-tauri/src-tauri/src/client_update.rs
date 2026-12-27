@@ -96,7 +96,7 @@ impl AppIndex {
             } else {
                 rule.message.trim()
             },
-            "source": website::CDN_APP_INDEX_URL,
+            "source": format!("https://github.com/{}/releases", website::GITHUB_REPO),
         }))
     }
 }
@@ -420,6 +420,21 @@ fn parse_app_index(value: &Value) -> Option<AppIndex> {
     Some(index)
 }
 
+/// 从 Release 正文里取 app-index 代码块里的 `app` 部分（可选）。
+fn release_policy_index(release: &Value) -> Option<Value> {
+    let body = release.get("body").and_then(Value::as_str)?;
+    let start = body.find("```app-index")?;
+    let rest = &body[start + "```app-index".len()..];
+    let end = rest.find("```")?;
+    let value: Value = serde_json::from_str(rest[..end].trim()).ok()?;
+    let app = value.get("app")?.clone();
+    // 策略里的 repo 不是本 fork 就整块丢掉（防的是把上游策略当自己的用）
+    if app.get("repo").and_then(Value::as_str) != Some(website::GITHUB_REPO) {
+        return None;
+    }
+    Some(app)
+}
+
 async fn resolve_app_index() -> AppIndex {
     let now = now_ms();
     {
@@ -429,15 +444,22 @@ async fn resolve_app_index() -> AppIndex {
             return guard.app_index.clone();
         }
     }
-    let fallback = format!("{}/app.json", api_base());
-    let fetched = match fetch_json(website::CDN_APP_INDEX_URL, 15_000).await {
-        Ok((status, value)) if status.is_success() => Some(value),
-        _ => fetch_json(&fallback, 15_000)
-            .await
-            .ok()
-            .filter(|(status, _)| status.is_success())
-            .map(|(_, value)| value),
-    };
+    // 本 fork 的发布策略（强制更新）压在 GitHub Release 正文的 app-index 块里；
+    // 没有那个块是常态 —— 用默认（不强更 + 本 fork 仓库）。上游那套官网 CDN
+    // 的 app.json 不再读取（那是上游自己的发布通道）。
+    let latest = format!(
+        "{}/repos/{}/releases/latest",
+        api_base(),
+        website::GITHUB_REPO,
+    );
+    let fetched = fetch_json(&latest, 15_000)
+        .await
+        .ok()
+        .filter(|(status, _)| status.is_success())
+        .map(|(_, value)| value)
+        .and_then(|release| {
+            release_policy_index(&release).map(|app| json!({ "schema": 1, "app": app }))
+        });
     let mut guard = lock();
     guard.index_checked_at = now;
     if let Some(parsed) = fetched.as_ref().and_then(parse_app_index) {
@@ -459,21 +481,8 @@ async fn resolve_trusted_digest(url: &str) -> Option<(String, u64)> {
     if let Some(found) = cached_digest(url) {
         return Some(found);
     }
-    if let Ok((status, feed)) = fetch_json(website::CDN_RELEASES_URL, DIGEST_FETCH_TIMEOUT_MS).await
-    {
-        if status.is_success()
-            && feed.get("repository").and_then(Value::as_str) == Some(target.repository.as_str())
-        {
-            if let Some(list) = feed.get("releases").and_then(Value::as_array) {
-                for release in list {
-                    remember_release_digests(release, &target.repository);
-                }
-                if let Some(found) = cached_digest(url) {
-                    return Some(found);
-                }
-            }
-        }
-    }
+    // 摘要只从 GitHub Release API 取（`assets[].digest`）；上游那个官网 CDN 清单
+    // 是上游自己的发布通道，本 fork 的版本不在里面。
     let endpoint = website::release_tag_api_url(&target.repository, &target.tag);
     let (status, payload) = fetch_json(&endpoint, DIGEST_FETCH_TIMEOUT_MS).await.ok()?;
     if !status.is_success() {
@@ -549,36 +558,7 @@ async fn fetch_release(
     required: Option<&Value>,
 ) -> Result<Option<Value>, String> {
     let target = required.and_then(|rule| rule["targetVersion"].as_str());
-    if let Ok((status, feed)) = fetch_json(website::CDN_RELEASES_URL, REQUEST_TIMEOUT_MS).await {
-        if status.is_success()
-            && feed.get("repository").and_then(Value::as_str) == Some(repository)
-            && feed.get("releases").is_some_and(Value::is_array)
-        {
-            let items = &feed["releases"];
-            let picked = if let Some(target_ver) = target {
-                items.as_array().and_then(|list| {
-                    list.iter()
-                        .find(|item| {
-                            item["draft"] != true
-                                && compare_versions(
-                                    item["tag_name"].as_str().unwrap_or(""),
-                                    target_ver,
-                                ) == Some(0)
-                        })
-                        .cloned()
-                })
-            } else {
-                pick_listed_release(items, channels).cloned()
-            };
-            if picked.is_some() || required.is_none() {
-                if let Some(release) = picked.as_ref() {
-                    remember_release_digests(release, repository);
-                }
-                return Ok(picked.map(|item| release_json(&item, repository)));
-            }
-        }
-    }
-
+    // 直接查本仓库的 GitHub Release API（本 fork 没有上游那套官网 CDN 清单）
     let url = if let Some(target_ver) = target {
         format!(
             "{}/repos/{repository}/releases/tags/v{}",

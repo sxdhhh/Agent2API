@@ -244,20 +244,8 @@ pub async fn trusted_digest(value: &str) -> Option<(String, u64)> {
     if let Some(digest) = cached_for_target(&target) {
         return Some(digest);
     }
-    if let Ok(feed) = website::fetch_json(website::CDN_RELEASES_URL, DIGEST_FETCH_TIMEOUT_MS).await {
-        if feed.status.is_success()
-            && feed.value.get("repository").and_then(Value::as_str) == Some(target.repository.as_str())
-        {
-            if let Some(releases) = feed.value.get("releases").and_then(Value::as_array) {
-                for release in releases {
-                    remember_website_release(release, &target.repository);
-                }
-                if let Some(digest) = cached_for_target(&target) {
-                    return Some(digest);
-                }
-            }
-        }
-    }
+    // 摘要只从 GitHub Release API 取（`assets[].digest`）：本 fork 没有上游那套
+    // 官网 CDN 清单，读它只会白等一次超时。
     let endpoint = website::release_tag_api_url(&target.repository, &target.tag);
     let response = website::fetch_json(&endpoint, DIGEST_FETCH_TIMEOUT_MS).await.ok()?;
     if !response.status.is_success() {

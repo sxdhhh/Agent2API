@@ -9,6 +9,9 @@ export const APP_VERSION: string =
 
 const UPDATE_WEBSITE = 'https://agent2api.dev'
 const UPDATE_CDN = 'https://cdn.agent2api.dev'
+/** 本 fork 的软件更新发布仓库（与后端 `update::version::DEFAULT_REPO` 同一份） */
+const UPDATE_REPO = 'sxdhhh/Agent2API'
+const UPDATE_RELEASE_PAGE = `https://github.com/${UPDATE_REPO}/releases`
 
 function isAllowedWebsiteDownload(value: string): boolean {
   try {
@@ -20,6 +23,10 @@ function isAllowedWebsiteDownload(value: string): boolean {
         url.pathname.startsWith('/agent2api/installers/') ||
         url.pathname.startsWith('/agent2api/plugins/')
       )
+    }
+    // 本 fork 自己仓库的 Release 资产
+    if (url.origin === 'https://github.com') {
+      return url.pathname.startsWith(`/${UPDATE_REPO}/releases/download/`)
     }
     return false
   } catch {
@@ -37,13 +44,18 @@ export function resolveUpdatePageUrl(
 ): string {
   let target: URL
   try {
-    const parsed = value ? new URL(value) : new URL(`${UPDATE_WEBSITE}/downloads`)
+    const parsed = value ? new URL(value) : new URL(UPDATE_RELEASE_PAGE)
+    const ownPage =
+      parsed.origin === 'https://github.com' &&
+      parsed.pathname.startsWith(`/${UPDATE_REPO}/releases`)
     target =
-      parsed.origin === UPDATE_WEBSITE && !parsed.username && !parsed.password && !parsed.hash
+      (parsed.origin === UPDATE_WEBSITE && !parsed.username && !parsed.password && !parsed.hash)
         ? parsed
-        : new URL(`${UPDATE_WEBSITE}/downloads`)
+        : ownPage && !parsed.username && !parsed.password && !parsed.hash
+          ? parsed
+          : new URL(UPDATE_RELEASE_PAGE)
   } catch {
-    target = new URL(`${UPDATE_WEBSITE}/downloads`)
+    target = new URL(UPDATE_RELEASE_PAGE)
   }
   if (target.pathname === '/downloads' || target.pathname === '/downloads/') {
     if (

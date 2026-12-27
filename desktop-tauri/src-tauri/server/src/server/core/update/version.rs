@@ -16,14 +16,20 @@ use serde_json::Value;
 
 use crate::server::config::UpdateChannels;
 
-/// 官网发布策略尚未取得时使用的产物标识；所有查询仍通过官网。
-pub const DEFAULT_REPO: &str = "Agent2Builder/agent2api-releases";
+/// 软件更新的发布仓库（本 fork）：Release 由本仓库自己的 CI 构建并发布，
+/// 与上游官方版本的附件形态一致（安装包 + 服务端包 + sha256 校验文件）。
+/// 只在发布清单（app.json）尚未取得时作为默认值使用。
+pub const DEFAULT_REPO: &str = "sxdhhh/Agent2API";
+/// 本 fork 的 GitHub API 前缀（Release 查询 + 资产摘要都在这里取）。
+pub const GITHUB_API_BASE: &str = "https://api.github.com";
 
 /// 项目主页与开源链接不属于更新来源。
 pub const SOURCE_REPO: &str = "aimod-cc/Agent2API";
 
 pub fn api_base() -> &'static str {
-    super::website::API_BASE
+    // 软件更新查的是**本 fork 仓库**的 GitHub Release API —— 不走上游官网的
+    // update API（那是上游自己的发布通道，本 fork 的版本永远不会出现在那）。
+    GITHUB_API_BASE
 }
 
 /// 安装包体积上限：只用于拦明显异常的响应，避免把磁盘写满（Node 版 600MB）

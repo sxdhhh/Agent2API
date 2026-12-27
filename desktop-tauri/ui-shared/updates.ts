@@ -1,5 +1,9 @@
 export const UPDATE_WEBSITE = 'https://agent2api.dev'
 export const UPDATE_CDN = 'https://cdn.agent2api.dev'
+/** 本 fork 的软件更新发布仓库（释放本仓库自己的 Release） */
+export const UPDATE_REPO = 'sxdhhh/Agent2API'
+/** 本仓库 Release 页面（下载页兜底） */
+export const UPDATE_RELEASE_PAGE = `https://github.com/${UPDATE_REPO}/releases`
 
 export function websiteDownloadUrl(value: string): boolean {
   try {
@@ -9,17 +13,27 @@ export function websiteDownloadUrl(value: string): boolean {
     if (url.origin === UPDATE_CDN) {
       return url.pathname.startsWith('/agent2api/installers/') || url.pathname.startsWith('/agent2api/plugins/')
     }
+    // 本 fork 自己仓库的 Release 资产（GitHub 302 之后由后端逐跳校验）
+    if (url.origin === 'https://github.com') {
+      return url.pathname.startsWith(`/${UPDATE_REPO}/releases/download/`)
+    }
+    if (url.origin === 'https://api.github.com') {
+      return url.pathname.startsWith(`/repos/${UPDATE_REPO}/releases`)
+    }
     return false
   } catch { return false }
 }
 
 export function updatePageUrl(value?: string | null): string {
-  if (!value) return `${UPDATE_WEBSITE}/downloads`
+  if (!value) return UPDATE_RELEASE_PAGE
   try {
     const url = new URL(value)
-    return url.origin === UPDATE_WEBSITE && !url.username && !url.password
-      && !url.hash ? url.href : `${UPDATE_WEBSITE}/downloads`
-  } catch { return `${UPDATE_WEBSITE}/downloads` }
+    if (url.origin === UPDATE_WEBSITE && !url.username && !url.password && !url.hash) return url.href
+    // 本 fork 的 Release 页面（`https://github.com/sxdhhh/Agent2API/releases/**`）
+    if (url.origin === 'https://github.com' && url.pathname.startsWith(`/${UPDATE_REPO}/releases`)
+      && !url.username && !url.password && !url.hash) return url.href
+    return UPDATE_RELEASE_PAGE
+  } catch { return UPDATE_RELEASE_PAGE }
 }
 
 /**
