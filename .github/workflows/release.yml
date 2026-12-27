@@ -628,22 +628,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # 正文来源按优先级：
-          #   ① docs/release-notes/<版本>.md（仓库规范里的发布说明草稿）
-          #   ② 发布 ref 的提交信息（上游约定：提交信息即 release notes）
+          # 正文 = 发布提交的提交信息（上游约定：发布提交信息即 Release 正文）。
+          # 注意 `docs/release-notes/` 在 .gitignore 里（本机草稿，不入库），所以
+          # 不能从这里读 —— 只有提交信息在 CI 里拿得到。
           version="${{ steps.assets.outputs.version }}"
-          if [ -f "docs/release-notes/${version}.md" ]; then
-            cp "docs/release-notes/${version}.md" /tmp/release-notes.md
-            echo "正文取自 docs/release-notes/${version}.md"
-          else
-            ref="${{ env.REF }}"
-            git fetch --depth=1 origin "$ref" 2>/dev/null || true
-            git log -1 --format=%B FETCH_HEAD > /tmp/release-notes.md 2>/dev/null \
-              || git log -1 --format=%B > /tmp/release-notes.md
-            if [ -z "$(printf '%s' "$(cat /tmp/release-notes.md)" | tr -d '[:space:]')" ]; then
-              printf 'Agent2API %s' "$version" > /tmp/release-notes.md
-            fi
-            echo "正文取自提交信息"
+          ref="${{ env.REF }}"
+          git fetch --depth=1 origin "$ref" 2>/dev/null || true
+          git log -1 --format=%B FETCH_HEAD > /tmp/release-notes.md 2>/dev/null \
+            || git log -1 --format=%B > /tmp/release-notes.md
+          if [ -z "$(printf '%s' "$(cat /tmp/release-notes.md)" | tr -d '[:space:]')" ]; then
+            printf 'Agent2API %s' "$version" > /tmp/release-notes.md
           fi
           echo "notes_len=$(wc -c < /tmp/release-notes.md)" >> "$GITHUB_OUTPUT"
       - name: 创建 / 更新 GitHub Release
