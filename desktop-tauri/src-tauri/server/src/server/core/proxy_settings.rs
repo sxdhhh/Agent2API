@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 use crate::server::db::Db;
 
 pub const KV_KEY: &str = "proxySettings";
+/// 节点监听端口范围的默认值（mihomo 给订阅节点分配本地监听器时用）
+pub const DEFAULT_LISTENER_PORT_BASE: u16 = 19101;
+pub const DEFAULT_LISTENER_PORT_END: u16 = 19200;
 pub const DEFAULT_TEST_URL: &str = "https://www.google.com/generate_204";
 const MAX_URL_LENGTH: usize = 2048;
 static DB: OnceLock<Option<Db>> = OnceLock::new();
@@ -48,6 +51,30 @@ fn write_raw(value: &Value) -> Result<(), String> {
     .ok_or_else(|| "设置数据库不可用".to_string())??;
     crate::server::core::cloud_sync::auto_sync::notify_change();
     Ok(())
+}
+
+/// 端口字段 → 合法的 u16（数字或数字字符串）。
+fn port_of(value: Option<&Value>) -> Option<u16> {
+    let number = match value {
+        Some(Value::Number(number)) => number.as_f64()?,
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    if !number.is_finite() || number.fract() != 0.0 || !(1.0..=65535.0).contains(&number) {
+        return None;
+    }
+    Some(number as u16)
+}
+
+/// 节点监听端口的分配范围 `(base, end)`（含端点）。存量非法时回落默认。
+pub fn listener_port_range() -> (u16, u16) {
+    let raw = read_raw();
+    let base = port_of(raw.get("listenerPortBase"));
+    let end = port_of(raw.get("listenerPortEnd"));
+    match (base, end) {
+        (Some(base), Some(end)) if base <= end => (base, end),
+        _ => (DEFAULT_LISTENER_PORT_BASE, DEFAULT_LISTENER_PORT_END),
+    }
 }
 
 pub fn test_url() -> Option<String> {

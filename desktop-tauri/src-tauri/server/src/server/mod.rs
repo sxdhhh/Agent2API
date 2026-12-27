@@ -419,6 +419,36 @@ impl ServerState {
         // 与任务状态同为「kv 固定键 + 整份读写」的形态，把同一个 `Db` 传进去。
         // 它不参与启动预热，位置只要求早于任何一次 `/api/proxies/pool*` 请求。
         core::proxy_pool::install(db.clone());
+        // 订阅存储（「订阅管理」维护的订阅链接）：与 proxyPool 同一形态的 kv 固定键。
+        core::subscriptions::install(db.clone());
+        // 订阅内核（mihomo sidecar）的命令 worker：单条队列串行消费内核操作。
+        core::sub_kernel::spawn_worker();
+        // 清理孤儿订阅节点（内核未安装 / 手动关闭期间删掉的订阅没有人来收）。
+        match core::subscriptions::live_ids() {
+            Ok(live) => match core::proxy_pool::prune_orphan_subscription_items(&live) {
+                Ok(changes) if changes > 0 => logging::console_line(
+                    "[Subscription]",
+                    &format!("已清理 {changes} 个不属于任何订阅的节点"),
+                ),
+                Ok(_) => {}
+                Err(error) => logging::console_line(
+                    "[Subscription]",
+                    &format!("清理孤儿订阅节点失败: {error}"),
+                ),
+            },
+            Err(error) => logging::console_line(
+                "[Subscription]",
+                &format!("跳过孤儿节点清理（{error}）"),
+            ),
+        }
+        // 内核已安装且有启用的订阅 → 自动拉起（未安装时不自动下载）。
+        if core::subscriptions::should_autostart() {
+            let providers = core::subscriptions::enabled_provider_inputs();
+            crate::spawn_task(async move {
+                core::sub_kernel::request_restart(providers);
+            });
+            logging::console_line("[Subscription]", "检测到已安装的代理内核与启用的订阅，后台自动拉起");
+        }
         core::task_plugins::install(db.clone());
         core::proxy_settings::install(db.clone());
         // 先装云同步设置；自动同步须等账号迁移完成后启动，不能上传半份启动状态。
@@ -507,6 +537,8 @@ impl ServerState {
         // 的其余部分（日志、模型目录、健康检查、配置页）不依赖账号，让它们继续
         // 可用比整体拒绝启动更有用 —— 用户能在界面上看到那条 ❌ 日志并处理磁盘问题。
         let store = AccountStore::with_db(db.clone());
+        // 账号存储句柄给订阅内核（lazy listeners：内核 runtime 读「哪些订阅节点需要监听器」）。
+        core::sub_kernel::install_store(Some(store.clone()));
         // 插件家的登录回调要把账号落库，而那条链路拿不到 ServerState（它是
         // trait 方法，签名里只有一个插件不用的 &AccountStore）。装一个进程级
         // 句柄，见 `account_store::plugin_accounts::shared`。

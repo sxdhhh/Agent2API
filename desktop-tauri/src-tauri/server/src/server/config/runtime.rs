@@ -183,6 +183,10 @@ pub struct RuntimeConfig {
     pub(super) update_proxy: Option<Value>,
     /// 正式版与 beta 的关注策略；与当前安装版本无关。
     pub(super) update_channels: UpdateChannels,
+    /// 代理内核（mihomo）的存放目录（`kernelDir`：None = 默认 `{config_dir}/proxy-kernel`）。
+    pub(super) kernel_dir: Option<String>,
+    /// 代理内核的下载出网线路（`kernelProxy`：None = 默认链）。
+    pub(super) kernel_proxy: Option<Value>,
     /// 磁盘上那份 JSON 对象（含未知字段），写盘时的全量底稿
     pub(super) raw: Map<String, Value>,
 }

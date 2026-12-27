@@ -621,3 +621,58 @@ pub fn set_prompt_gateway(provider_id: &str, flag: Option<bool>) -> bool {
 // 一句话总结这个不对称：**读是历史数据的入口，写是已经不存在的功能**。
 // 将来若真的支持「更换数据库位置」，那应该是「新建库 + 导入 + 切配置目录」，
 // 而不是把某一个键改个值 —— 所以那时也不该把这个写函数拿回来。
+
+// ─── 代理内核：存放目录与下载线路（kernelDir / kernelProxy）──────
+/// 内核存放目录的**原始配置值**（未设置 / 空串给 None）。
+pub fn kernel_dir_raw() -> Option<String> {
+    if let Ok(guard) = CONFIG.read() {
+        if let Some(config) = guard.as_ref() {
+            return config.kernel_dir.clone();
+        }
+    }
+    None
+}
+/// 写入内核存放目录（None = 恢复默认目录，连键一起删）。
+pub fn set_kernel_dir(dir: Option<String>) -> bool {
+    update(move |config| {
+        let cleaned = dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        match cleaned {
+            Some(value) => {
+                config.raw.insert(KEY_KERNEL_DIR.to_string(), Value::String(value.clone()));
+                config.kernel_dir = Some(value);
+            }
+            None => {
+                config.raw.remove(KEY_KERNEL_DIR);
+                config.kernel_dir = None;
+            }
+        }
+    })
+}
+/// 只取内核下载线路的轻量读取（不克隆整份 raw）。
+pub fn kernel_proxy() -> Option<Value> {
+    if let Ok(guard) = CONFIG.read() {
+        if let Some(config) = guard.as_ref() {
+            return config.kernel_proxy.clone();
+        }
+    }
+    None
+}
+/// 写入内核下载线路（None = 默认链）。
+pub fn set_kernel_proxy(proxy: Option<Value>) -> bool {
+    update(move |config| {
+        match proxy.clone() {
+            Some(value) => {
+                config.raw.insert(KEY_KERNEL_PROXY.to_string(), value);
+                config.kernel_proxy = proxy.clone();
+            }
+            None => {
+                config.raw.remove(KEY_KERNEL_PROXY);
+                config.kernel_proxy = None;
+            }
+        }
+    })
+}

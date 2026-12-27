@@ -63,8 +63,12 @@ fn is_clash(item: &Value) -> bool {
     item.get("source").and_then(Value::as_str) == Some("clash")
 }
 
+fn is_subscription_item(item: &Value) -> bool {
+    item.get("source").and_then(Value::as_str) == Some("subscription")
+}
+
 fn is_supported(item: &Value) -> bool {
-    is_manual(item) || is_clash(item)
+    is_manual(item) || is_clash(item) || is_subscription_item(item)
 }
 
 pub(crate) fn raw_items() -> Vec<Value> {
@@ -187,6 +191,29 @@ pub fn is_enabled(item: &Value) -> bool {
 }
 
 pub fn resolve_item(item: &Value) -> Option<ProxyResolution> {
+    if is_subscription_item(item) {
+        // 订阅节点：地址是内核起的本地 mixed 监听器（127.0.0.1:端口），
+        // 端口在同步时由 sub_kernel 写进条目；无端口 = 未分配（lazy listeners）
+        let Some(port) = valid_port(item.get("port")) else {
+            let provider_id = text_of(item, "providerId");
+            let node_alive = crate::server::core::subscriptions::ids().contains(&provider_id);
+            return Some(ProxyResolution::Failed(if node_alive {
+                "该节点的监听端口尚未就绪（在账号或更新设置中选中并保存后，内核会自动分配端口）".to_string()
+            } else {
+                "订阅节点已不存在（订阅更新后节点被移除，等下一次同步或重新订阅）".to_string()
+            }));
+        };
+        return Some(ProxyResolution::Resolved(crate::server::core::proxies::ResolvedProxy {
+            source: "pool".to_string(),
+            protocol: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: Some(port),
+            username: String::new(),
+            password: String::new(),
+            label: String::new(),
+            non_direct: false,
+        }));
+    }
     if is_clash(item) {
         return resolve_account_proxy(Some(&json!({
             "source": "clash",
@@ -298,7 +325,7 @@ fn describe_item_with(
     json!({
         "id": text_of(item, "id"),
         "name": text_of(item, "name"),
-        "source": if is_clash(item) { "clash" } else { "manual" },
+        "source": if is_clash(item) { "clash" } else if is_subscription_item(item) { "subscription" } else { "manual" },
         "enabled": is_enabled(item),
         "sourceEnabled": !matches!(item.get("enabled"), Some(Value::Bool(false))),
         "localDisabled": matches!(item.get("localDisabled"), Some(Value::Bool(true))),
@@ -313,6 +340,8 @@ fn describe_item_with(
         "createdAt": item.get("createdAt").cloned().unwrap_or(Value::from(0)),
         "updatedAt": item.get("updatedAt").cloned().unwrap_or(Value::from(0)),
         "lastTest": item.get("lastTest").cloned().unwrap_or(Value::Null),
+        "providerId": text_of(item, "providerId"),
+        "node": text_of(item, "node"),
         "resolved": resolved,
         "resolveError": resolve_error,
     })
@@ -891,4 +920,345 @@ mod tests {
         assert_eq!(migrated["name"], "🇹🇼 台湾08");
         assert_eq!(migrated["port"], 18004);
     }
+}
+
+// ─── 订阅节点同步（从 3.3.0-beta.6 前的实现恢复）─────────────
+
+pub fn prune_orphan_subscription_items(
+    live_provider_ids: &std::collections::HashSet<String>,
+) -> Result<usize, String> {
+    let mut items = read_items();
+    let before = items.len();
+    items.retain(|item| {
+        if !is_subscription_item(item) {
+            return true;
+        }
+        item.get("providerId")
+            .and_then(Value::as_str)
+            .map(|provider_id| live_provider_ids.contains(provider_id))
+            .unwrap_or(false) // 没有归属信息的坏行（手工改库）：清掉
+    });
+    let changes = before - items.len();
+    if changes > 0 {
+        write_items(&items)?;
+    }
+    Ok(changes)
+}
+
+/// 删除一条订阅节点的**孤儿**条目（所属订阅已不存在）。
+///
+/// 只服务「手动清理」这一条出路：正常路径下订阅删除 / 禁用后条目会随
+/// 同步自动摘掉（见 `sync_subscription_nodes`），孤儿只出现在数据被外部
+/// 工具清掉的场景（例如旧版进程误删 `subscriptions` 存储键 —— 实测踩过）：
+/// 那时条目归属的订阅已经不存在，任何同步都不会再碰它，界面上需要一条
+/// 手动删掉它的路。仍然拒绝 clash 条目与手动条目 —— 它们不属于订阅，
+/// 不能借这个入口绕过各自的只读 / 正常写路径。
+///
+/// **是否孤儿由调用方（api 层）判定**：本模块不认识订阅存储（依赖方向
+/// 是 subscriptions/sub_kernel → proxy_pool），只认「source == subscription」
+/// 这一个形状约束。
+pub fn remove_subscription_orphan(id: &str) -> Result<(Vec<Value>, String), String> {
+    let mut items = read_items();
+    let Some(index) = items
+        .iter()
+        .position(|item| item.get("id").and_then(Value::as_str) == Some(id))
+    else {
+        return Err(format!("代理「{id}」不存在"));
+    };
+    if !is_subscription_item(&items[index]) {
+        return Err(readonly_hint(&items[index]));
+    }
+    let removed = items.remove(index);
+    write_items(&items)?;
+    let name = text_of(&removed, "name");
+    logging::log(
+        "[Proxies]",
+        &format!("🗑️ 删除订阅节点「{name}」（所属订阅已不存在，手动清理）"),
+    );
+    Ok((list(), name))
+}
+
+// ─── 订阅节点同步（全量镜像，内核拉到订阅后调用）─────────────
+
+/// 一个待镜像的订阅节点（`core::sub_kernel` 在 provider 同步后构造）。
+///
+/// 定义在**本模块**而不是 sub_kernel：依赖方向是 sub_kernel → proxy_pool
+/// （内核把节点写进来），反向会让两个模块成环 —— 订阅条目的端口存在条目
+/// 自身里，本模块的解析（`resolve_item`）不需要回查内核。
+pub struct SubscriptionNodeTarget {
+    /// 订阅 id（与 `core::subscriptions` 条目的 id 一致；同步定位条目用它）
+    pub provider_id: String,
+    /// 订阅名（条目名的前半段）
+    pub sub_name: String,
+    /// 节点名（条目名的后半段；同时是内核配置里监听器绑定的出口名）
+    pub node: String,
+    /// 内核监听端口；**None = 未分配**（lazy listeners：只为账号或服务线路引用的
+    /// 节点开监听器，未引用的节点仍镜像进池供浏览选择，端口为空 —— 引用后
+    /// 由对账链路触发内核重启补上，见 `api::proxies::reconcile_listeners`）
+    pub port: Option<u16>,
+}
+
+/// 把订阅节点集合整体镜像进池（与 `sync_clash` 同一套只读镜像语义）：
+///
+///   · 集合里的节点 upsert（按 `providerId + node` 定位：**已存在的沿用 id**
+///     —— 账号按 id 引用池条目，重生成 id 会让引用全部悬空）；
+///   · 订阅侧已消失的（或订阅被删 / 被禁用后不再出现在集合里的）镜像条目摘掉；
+///   · 同一订阅内**本次清单里已不存在**的节点条目也摘掉（见下方 ③）；
+///   · manual 与 clash 条目从不被碰。
+///
+/// 返回变更条数（「已是最新」时为 0）。注意目标集合是**全部启用订阅的全部
+/// 节点**：只传一条订阅的节点时，其它订阅的条目会被当作「已消失」摘掉
+/// （调用方要传全量 —— sub_kernel 的同步总是构造全量）。
+///
+/// `referenced_ids` 是被账号 / 服务线路引用的池条目 id：③ 的清理会跳过它们
+/// （节点在订阅里没了但账号还挂着 —— 保留条目让用户看见「这条引用失效了」，
+/// 比静默删掉、账号侧变成「代理不存在」更容易排查）。
+pub fn sync_subscription_nodes(
+    targets: &[SubscriptionNodeTarget],
+    referenced_ids: &std::collections::HashSet<String>,
+) -> Result<usize, String> {
+    let now = logging::now_ms();
+    let mut items = read_items();
+    let mut changes = 0usize;
+
+    // ① 目标集合逐条 upsert（沿用已有条目的 id / createdAt / lastTest）
+    for target in targets {
+        let name = if target.sub_name.is_empty() {
+            target.node.clone()
+        } else {
+            format!("{} · {}", target.sub_name, target.node)
+        };
+        let existing = items.iter_mut().position(|item| {
+            is_subscription_item(item)
+                && item.get("providerId").and_then(Value::as_str) == Some(target.provider_id.as_str())
+                && item.get("node").and_then(Value::as_str) == Some(target.node.as_str())
+        });
+        match existing {
+            Some(index) => {
+                let current_port = items[index].get("port").and_then(Value::as_u64).map(|v| v as u16);
+                let port_changed = current_port != target.port;
+                let name_changed = text_of(&items[index], "name") != name;
+                if port_changed || name_changed {
+                    if let Some(object) = items[index].as_object_mut() {
+                        object.insert("name".to_string(), Value::String(name));
+                        // None = 未分配端口（lazy listeners）：写 null 而不是删键，
+                        // 前端按 null 显示「未分配」
+                        object.insert(
+                            "port".to_string(),
+                            target.port.map(|port| Value::from(port)).unwrap_or(Value::Null),
+                        );
+                        object.insert("updatedAt".to_string(), Value::from(now));
+                    }
+                    changes += 1;
+                }
+            }
+            None => {
+                items.insert(
+                    0,
+                    json!({
+                        "id": new_id(),
+                        "name": name,
+                        "source": "subscription",
+                        "providerId": target.provider_id,
+                        "node": target.node,
+                        "enabled": true,
+                        // None = 未分配（lazy listeners，见 SubscriptionNodeTarget.port）
+                        "port": target.port.map(|port| Value::from(port)).unwrap_or(Value::Null),
+                        "createdAt": now,
+                        "updatedAt": now,
+                        "lastTest": Value::Null,
+                    }),
+                );
+                changes += 1;
+            }
+        }
+    }
+
+    // ② 目标集合之外（且 providerId 不在集合里）的订阅镜像条目摘掉。
+    //
+    // 判据刻意按 **providerId** 而不是节点名：节点名随订阅内容变化（机场
+    // 改名很常见），按名判定会把改名后的节点删了重加（id 变了，账号引用
+    // 悬空）。providerId 不在本次集合 = 该订阅被删 / 被禁用 / 已无节点，
+    // 它名下的全部条目才真正该走。
+    //
+    // ③ 同一订阅内、本次清单里已经没有的节点条目摘掉 —— 这一段正是「按名
+    // 判定会误删改名节点」的代价兑现处：不改名就没事，一旦改名旧条目就永远
+    // 等不到同名节点来更新它，从此挂在池里（实测「魔戒」订阅的
+    // `剩余流量：X GB` 每更新一次沉淀一条，攒了 7 条）。判据取交集而非并集：
+    // 只有「providerId 还活着」时才进 ③，providerId 整个消失的走 ②。
+    let live_providers: std::collections::HashSet<&str> = targets
+        .iter()
+        .map(|target| target.provider_id.as_str())
+        .collect();
+    // 本次清单里的 (providerId, node) 全集：③ 用它判断某条目是否还该存在
+    let live_nodes: std::collections::HashSet<(&str, &str)> = targets
+        .iter()
+        .map(|target| (target.provider_id.as_str(), target.node.as_str()))
+        .collect();
+    let before = items.len();
+    items.retain(|item| {
+        if !is_subscription_item(item) {
+            return true;
+        }
+        let Some(provider_id) = item.get("providerId").and_then(Value::as_str) else {
+            return false; // 没有引用信息的坏行（手工改库），清掉
+        };
+        if !live_providers.contains(provider_id) {
+            return false; // ②：订阅整个没了
+        }
+        // ③：订阅还在，但这个节点在最新清单里已经不存在
+        let Some(node) = item.get("node").and_then(Value::as_str) else {
+            return false; // 缺节点名的坏行，与上面同理
+        };
+        if live_nodes.contains(&(provider_id, node)) {
+            return true;
+        }
+        // 账号还挂着这条引用：留着，让用户看到「引用失效」而不是让它凭空消失
+        let referenced = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| referenced_ids.contains(id))
+            .unwrap_or(false);
+        referenced
+    });
+    changes += before - items.len();
+
+    if changes > 0 {
+        write_items(&items)?;
+    }
+    Ok(changes)
+}
+
+/// 把**全部订阅镜像条目**的端口清空（删内核时调用，见
+/// `sub_kernel` worker 的 Remove 分支）。
+///
+/// ── 为什么清端口而不是把条目摘掉 ────────────────────────────
+/// `sync_subscription_nodes(&[])` 会把订阅镜像整批摘掉，但重装内核后重新镜像
+/// 出来的是**新 id**（`new_id()`），账号里存的旧 id 就永久悬空了 —— 用户只是
+/// 删了个内核，回头再装上却发现所有引用订阅节点的账号都解析不出来，得逐个重配。
+/// 端口置空的语义反而更准：节点还在（订阅还在），只是**这一轮没有监听器**，
+/// 与 lazy listeners 的「未分配端口」是同一个状态；重装内核后同步按
+/// `providerId + node` 命中同一条，端口原位写回，账号引用自然复活。
+///
+/// 保留 `lastTest`（历史读数，重启换端口后同样会留存）。返回变更条数。
+pub fn unprovision_subscription_nodes() -> Result<usize, String> {
+    let now = logging::now_ms();
+    let mut items = read_items();
+    let mut changes = 0usize;
+    for item in items.iter_mut() {
+        if !is_subscription_item(item) || valid_port(item.get("port")).is_none() {
+            continue;
+        }
+        let Some(object) = item.as_object_mut() else { continue };
+        object.insert("port".to_string(), Value::Null);
+        object.insert("updatedAt".to_string(), Value::from(now));
+        changes += 1;
+    }
+    if changes > 0 {
+        write_items(&items)?;
+    }
+    Ok(changes)
+}
+
+/// 被引用的订阅节点键集合（`<订阅id>::<节点名>`，与内核端口注册表的键同一形态）。
+///
+/// `pool_ids` 是账号与服务线路的池引用合集（`usage::referenced_pool_ids`）。id 不在池里
+/// 的引用（条目已被删）查不出节点、自然跳过 —— 那类引用解析时本来就会报「不存在」。
+/// 内核的 `allocate_listeners` 用它决定「哪些节点开监听器」（lazy listeners）。
+///
+/// **本页禁用中的条目不算**（`is_enabled`）：账号虽然还引用着它，但引用解析已经
+/// 按「已禁用」失败并回退直连了（见 `resolve_reference`）—— 再给它开着监听端口
+/// 就是为一条没人用的节点白占端口，也与用户在启用列上按下的那一下自相矛盾。
+pub fn subscription_node_keys(pool_ids: &std::collections::HashSet<&str>) -> std::collections::HashSet<String> {
+    read_items()
+        .iter()
+        .filter(|item| is_subscription_item(item) && is_enabled(item))
+        .filter(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .map(|id| pool_ids.contains(id))
+                .unwrap_or(false)
+        })
+        .filter_map(|item| {
+            let provider_id = item.get("providerId").and_then(Value::as_str)?;
+            let node = item.get("node").and_then(Value::as_str)?;
+            Some(format!("{provider_id}::{node}"))
+        })
+        .collect()
+}
+
+/// 内核该给哪些节点开监听器：**账号或服务线路引用中的条目**（禁用中的不算）。
+///
+/// 内核侧（`runtime::listener_node_keys`）与对账判定
+/// （`api::proxies::reconcile_listeners`）都从这一处取，必须同一口径
+/// —— 口径不一致就会出现「判定说没有缺口、内核却不建」这类谁也解释不清的
+/// 状态。测试不在此列（测试走统一测试口，不需要端口，见模块头）。
+pub fn listener_node_keys(pool_ids: &std::collections::HashSet<&str>) -> std::collections::HashSet<String> {
+    subscription_node_keys(pool_ids)
+}
+
+/// 测试目标（`api::proxies::pool_test` 读它）：条目的展示名与订阅节点的定位
+/// 信息（manual / clash 条目的 `provider_id` / `node` 为空串 —— 它们不走内核）。
+pub struct TestTarget {
+    /// 条目展示名（测试结果与日志里标「测的是谁」）
+    pub name: String,
+    /// manual | clash | subscription
+    pub source: String,
+    /// 订阅 id（订阅节点定位内核里的节点用）
+    pub provider_id: String,
+    /// 节点名（同上）
+    pub node: String,
+}
+
+/// 找一条池条目作为测试目标（不存在报错）。
+pub fn test_target(id: &str) -> Result<TestTarget, String> {
+    let Some(item) = find_raw(id) else {
+        return Err(format!("代理「{id}」不存在或已被删除"));
+    };
+    Ok(TestTarget {
+        name: display_name(&item, id),
+        source: text_of(&item, "source"),
+        provider_id: text_of(&item, "providerId"),
+        node: text_of(&item, "node"),
+    })
+}
+
+/// 这条订阅条目现在**需要监听器却没有端口**吗（启用后要不要补建的判据）。
+///
+/// 判据与 `listener_node_keys` 完全同口径（账号或服务线路引用，禁用中的不算），
+/// 只是限定到一条：订阅条目已启用、端口还空着，并且在 `referenced` 引用合集里。
+///
+/// 与内核侧同口径是硬要求：口径不一致就会出现「判定说没有缺口、内核却不建」
+/// 这类谁也解释不清的状态（补建那条链的注释里也写着同一句话）。
+pub fn needs_listener(id: &str, referenced: &std::collections::HashSet<&str>) -> bool {
+    let Some(item) = find_raw(id) else {
+        return false;
+    };
+    if !is_subscription_item(&item) || !is_enabled(&item) {
+        return false;
+    }
+    if valid_port(item.get("port")).is_some() {
+        return false;
+    }
+    referenced.contains(id)
+}
+
+/// 列出池里订阅节点的**端口状态**（`{providerId, node, port}`，`port` 为
+/// null 表示未分配）。
+///
+/// 对账链路（`api::proxies::reconcile_listeners`）的读入口：拿它和「该开
+/// 监听器的节点集合」（`listener_node_keys`）比对 —— 该开却没端口的要补建，
+/// 端口还挂着却不该开的要回收。`provider_nodes`（provider 缓存）里没有的
+/// 节点跳过 —— 订阅还没拉到内容时谈不上补建。
+pub fn subscription_entries_with_ports() -> Vec<(String, String, Option<u16>)> {
+    read_items()
+        .iter()
+        .filter(|item| is_subscription_item(item))
+        .filter_map(|item| {
+            let provider_id = item.get("providerId").and_then(Value::as_str)?.to_string();
+            let node = item.get("node").and_then(Value::as_str)?.to_string();
+            let port = item.get("port").and_then(Value::as_u64).map(|v| v as u16);
+            Some((provider_id, node, port))
+        })
+        .collect()
 }

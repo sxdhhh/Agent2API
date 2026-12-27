@@ -5,6 +5,9 @@ use axum::body::Bytes;
 use axum::response::Response;
 use serde_json::{json, Value};
 
+/// 订阅节点测试全程持锁：切组与测试之间不允许另一条测试把组切走。
+static SUB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 use crate::server::core::egress;
 use crate::server::core::proxies::normalize_account_proxy;
 use crate::server::core::{proxy_pool, proxy_settings};
@@ -271,13 +274,71 @@ pub async fn pool_enable(state: &ServerState, body: &Bytes) -> Response {
     };
     match proxy_pool::set_enabled(id, enabled) {
         Ok(change) => {
+            let listener = listener_flow(state, id, &change);
             let mut data = pool_payload(state);
             data["name"] = json!(change.name);
             data["enabled"] = json!(change.enabled);
+            data["listener"] = json!(listener);
             ok_json(data)
         }
         Err(message) => management_error(400, message),
     }
+}
+
+/// 开关之后的内核联动，返回响应里的 `listener`（`none` / `closing` / `opening`）。
+fn listener_flow(state: &ServerState, id: &str, change: &proxy_pool::EnabledChange) -> &'static str {
+    if change.source != "subscription" {
+        return "none";
+    }
+    if !crate::server::core::sub_kernel::installed() {
+        return "none";
+    }
+    if change.enabled {
+        let pool_ids = proxy_pool::usage::referenced_pool_ids(Some(state.store()));
+        let borrowed: std::collections::HashSet<&str> = pool_ids.iter().map(String::as_str).collect();
+        if !proxy_pool::needs_listener(id, &borrowed) {
+            return "none";
+        }
+        if reconcile_listeners(state) { "opening" } else { "none" }
+    } else if reconcile_listeners(state) {
+        "closing"
+    } else {
+        "none"
+    }
+}
+
+/// 监听器对账：按账号/服务线路引用补建缺失端口、回收多余端口。
+pub fn reconcile_listeners(state: &ServerState) -> bool {
+    let pool_ids = proxy_pool::usage::referenced_pool_ids(Some(state.store()));
+    let borrowed: std::collections::HashSet<&str> = pool_ids.iter().map(String::as_str).collect();
+    let wanted = proxy_pool::listener_node_keys(&borrowed);
+    let mut missing = 0usize;
+    let mut stale = 0usize;
+    for (provider_id, node, port) in proxy_pool::subscription_entries_with_ports() {
+        match (wanted.contains(&format!("{provider_id}::{node}")), port) {
+            (true, None) => missing += 1,
+            (false, Some(_)) => stale += 1,
+            _ => {}
+        }
+    }
+    if missing == 0 && stale == 0 {
+        return false;
+    }
+    if crate::server::core::sub_kernel::is_manually_halted() {
+        logging::log(
+            "[Proxies]",
+            &format!("内核已手动关闭 —— 监听器对账暂缓（{missing} 个待补建 / {stale} 个待回收）"),
+        );
+        return false;
+    }
+    crate::server::core::sub_kernel::request_restart(
+        crate::server::core::subscriptions::enabled_provider_inputs(),
+    );
+    logging::log(
+        "[Proxies]",
+        &format!("🔄 监听器对账：{missing} 个待补建 / {stale} 个待回收，已请求内核重建"),
+    );
+    true
 }
 
 pub async fn pool_test(state: &ServerState, body: &Bytes) -> Response {
@@ -286,11 +347,38 @@ pub async fn pool_test(state: &ServerState, body: &Bytes) -> Response {
         Err(_) => return management_error(400, "请求内容不是有效 JSON"),
     };
     let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-    let proxy = match proxy_pool::resolve_for_test(id) {
-        Ok(proxy) => proxy,
+    let target = match proxy_pool::test_target(id) {
+        Ok(target) => target,
         Err(message) => return management_error(400, message),
     };
-    let result = egress::test_proxy(Some(&proxy)).await;
+    // 订阅节点走内核统一测试口（切组到目标节点）；manual / clash 走原解析。
+    let (proxy, result) = if target.source == "subscription" {
+        let _guard = SUB_TEST_LOCK.lock().await;
+        match crate::server::core::sub_kernel::runtime::select_test_node(&target.provider_id, &target.node).await {
+            Ok(port) => {
+                let proxy = crate::server::core::proxies::ResolvedProxy {
+                    source: "pool".to_string(),
+                    protocol: "http".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    port: Some(port),
+                    username: String::new(),
+                    password: String::new(),
+                    label: target.name.clone(),
+                    non_direct: false,
+                };
+                let result = egress::test_proxy(Some(&proxy)).await;
+                (proxy, result)
+            }
+            Err(message) => return management_error(400, message),
+        }
+    } else {
+        let proxy = match proxy_pool::resolve_for_test(id) {
+            Ok(proxy) => proxy,
+            Err(message) => return management_error(400, message),
+        };
+        let result = egress::test_proxy(Some(&proxy)).await;
+        (proxy, result)
+    };
     let write_error = proxy_pool::record_test(id, &proxy_pool::TestOutcome {
         success: result.success,
         ip: result.ip.clone(),

@@ -278,6 +278,13 @@ pub(super) fn build(raw: Map<String, Value>) -> RuntimeConfig {
             .filter(|value| !value.is_null())
             .cloned(),
         update_channels: UpdateChannels::from_raw(&raw),
+        // 内核存放目录：空串/相对路径在 `kernel_dir()` 读侧判定，这里只去空串
+        kernel_dir: string_field(&raw, KEY_KERNEL_DIR),
+        // 内核下载线路：null / 缺省 = 默认链
+        kernel_proxy: raw
+            .get(KEY_KERNEL_PROXY)
+            .filter(|value| !value.is_null())
+            .cloned(),
         raw,
     }
 }

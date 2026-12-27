@@ -621,9 +621,25 @@ fn panel_router_inner(state: ServerState, include_health: bool) -> Router {
         .route("/api/proxies/pool/test", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/sync-clash", any(api::accounts::proxies_entry))
         .route("/api/proxies/settings", any(api::accounts::proxies_entry))
-        // ── 已下线的订阅入口只返回状态，不再读取请求体或执行内核操作 ──
-        .route("/api/subscriptions", any(retired_proxy_feature))
-        .route("/api/subscriptions/{*rest}", any(retired_proxy_feature))
+        // ── 订阅（「网络代理」页的订阅区块：机场订阅 → 内核本地监听器）──
+        // 固定路径 + api::subscriptions::entry 按 (方法, 剩余段) 分发
+        .route("/api/subscriptions", any(api::subscriptions::entry))
+        .route("/api/subscriptions/add", any(api::subscriptions::entry))
+        .route("/api/subscriptions/save", any(api::subscriptions::entry))
+        .route("/api/subscriptions/refresh", any(api::subscriptions::entry))
+        .route("/api/subscriptions/remove", any(api::subscriptions::entry))
+        .route("/api/subscriptions/decode-qr", any(api::subscriptions::entry))
+        .route("/api/subscriptions/kernel", any(api::subscriptions::entry))
+        .route("/api/subscriptions/kernel/download", any(api::subscriptions::entry))
+        .merge(
+            Router::new()
+                .route("/api/subscriptions/kernel/import", any(api::subscriptions::entry))
+                .layer(axum::extract::DefaultBodyLimit::max(api::subscriptions::MAX_KERNEL_UPLOAD_BYTES)),
+        )
+        .route("/api/subscriptions/kernel/download/cancel", any(api::subscriptions::entry))
+        .route("/api/subscriptions/kernel/restart", any(api::subscriptions::entry))
+        .route("/api/subscriptions/kernel/stop", any(api::subscriptions::entry))
+        .route("/api/subscriptions/kernel/remove", any(api::subscriptions::entry))
         // ── 积分 / 签到 / 运营活动（对照 server.mjs 871-911 行）──
         // 六条都挂在 protected（Node 版每条都调了 checkApiKey），
         // 失败时的 body 是 OpenAI 风格（那几条在 server.mjs 的大 try 里）
