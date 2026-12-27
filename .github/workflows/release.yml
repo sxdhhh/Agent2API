@@ -119,24 +119,19 @@ jobs:
           PY
 
   # ── macOS（双架构并行编译 → lipo 合并 → universal dmg）────────
-  macos-build:
-    name: macos-build (${{ matrix.arch }})
+  # ── macOS（单 job：一台机器上编双架构 → lipo 合并 → universal dmg）─────
+  # 曾拆成 macos-build 矩阵（arm64 + x64 两台并行）+ macos 汇总三件。
+  # 但 GitHub 的 macOS 池（免费公开仓库）在排队高峰**连续取不到机器**
+  # —— 两条矩阵任务只抢到一台、另一台等 15 分钟被判 cancelled
+  # （"The job was not acquired by Runner of type hosted"），于是 universal dmg
+  # 永远缺一半。现在改成**一台机器上先编 arm64 再编 x64**（Rust 各自一套 target，
+  # 合计约 40 分钟）、lipo 合并、直接 bundle 出 dmg —— 只申请一次机器，
+  # 排队不稳也不会丢掉某一个架构。
+  macos:
+    name: macos-universal
     needs: [plan]
     if: ${{ needs.plan.outputs.macos == 'true' }}
     runs-on: macos-15
-    strategy:
-      fail-fast: false
-      # 两个架构**串行**（max-parallel: 1）。曾让它们并行争同一块 Intel 池：
-      # GitHub 只会给其中一台机器，另一台等不到就被判 cancelled
-      # （"The job was not acquired by Runner of type hosted"），
-      # 于是 universal dmg 永远缺一半。串行虽然多花 20 分钟，但两台都能落地。
-      max-parallel: 1
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v7
       - name: 安装 Node
@@ -145,41 +140,7 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: desktop-tauri/package-lock.json
-      - name: 安装 Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - name: 缓存 Rust 依赖
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop-tauri/src-tauri -> ../../target
-          key: intel-${{ matrix.target }}
-      - name: 安装桌面端依赖
-        run: npm --prefix desktop-tauri ci
-      - name: 编译 macOS 可执行文件（${{ matrix.arch }}）
-        run: npm --prefix desktop-tauri run build -- --no-bundle --target ${{ matrix.target }}
-      - name: 上传单架构可执行文件
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-bin-${{ matrix.arch }}
-          path: target/${{ matrix.target }}/release/agent2api
-          if-no-files-found: error
-          retention-days: 3
-
-  macos:
-    name: macos-universal
-    needs: [plan, macos-build]
-    if: ${{ always() && needs.plan.outputs.macos == 'true' && needs.macos-build.result == 'success' }}
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v7
-      - name: 安装 Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: desktop-tauri/package-lock.json
-      - name: 安装 Rust
+      - name: 安装 Rust（双架构 target）
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -187,29 +148,23 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop-tauri/src-tauri -> ../../target
-          key: intel-universal
-      - name: 下载双架构二进制
-        uses: actions/download-artifact@v8
-        with:
-          name: macos-bin-arm64
-          path: macos-bins/arm64
-      - name: 下载 x64 二进制
-        uses: actions/download-artifact@v8
-        with:
-          name: macos-bin-x64
-          path: macos-bins/x64
+          key: macos-dual
+      - name: 安装桌面端依赖
+        run: npm --prefix desktop-tauri ci
+      - name: 编译 macOS arm64 可执行文件
+        run: npm --prefix desktop-tauri run build -- --no-bundle --target aarch64-apple-darwin
+      - name: 编译 macOS x64 可执行文件
+        run: npm --prefix desktop-tauri run build -- --no-bundle --target x86_64-apple-darwin
       - name: 合并为 universal 二进制
         run: |
           set -euo pipefail
           mkdir -p target/universal-apple-darwin/release
           lipo -create \
             -output target/universal-apple-darwin/release/agent2api \
-            macos-bins/arm64/agent2api \
-            macos-bins/x64/agent2api
+            target/aarch64-apple-darwin/release/agent2api \
+            target/x86_64-apple-darwin/release/agent2api
           chmod +x target/universal-apple-darwin/release/agent2api
           lipo -info target/universal-apple-darwin/release/agent2api
-      - name: 安装桌面端依赖
-        run: npm --prefix desktop-tauri ci
       - name: 打包 macOS 通用安装包
         working-directory: desktop-tauri
         env:
