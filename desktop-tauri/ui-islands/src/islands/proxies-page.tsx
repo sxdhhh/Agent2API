@@ -10,7 +10,9 @@ import {
   SelectItem, SelectTrigger, SelectValue, Spinner, StatusDot, Switch, Table, TableBody, TableCell,
   TableHead, TableHeader, TableRow, cn, type SegmentedControlOption,
 } from '@ui'
-import { poolItemAddress } from './accounts-shared'
+import {
+  isPortlessSubscription, kernelInstalled, poolItemAddress, portlessSubscriptionLabel,
+} from './accounts-shared'
 import { displayName as remoteDisplayName, target as remoteTarget } from './desktop-connection'
 import {
   batchTest, canRemoveItem, clearSelection, durationText, executeBatchRemove,
@@ -154,6 +156,16 @@ function ProxiesPage() {
       }
       case 'addr': {
         const address = poolItemAddress(item)
+        // 没有端口的订阅节点是 lazy listeners 的正常状态（未被引用 / 端口准备中 /
+        // 内核未安装），后端同样会带一条 resolveError，但画红会让整页看着像全挂了
+        // —— 按中性色显示，原因照旧挂在 title 上。
+        if (isPortlessSubscription(item)) {
+          return <div className='proxy-cell-inline flex min-w-0 items-center gap-1.5'>
+            <span className='min-w-0 truncate text-xs leading-[1.5] text-subtle' title={item.resolveError || undefined}>
+              {portlessSubscriptionLabel(item, kernelInstalled())}
+            </span>
+          </div>
+        }
         if (!address && item.resolveError) {
           return <div className='proxy-cell-inline flex min-w-0 items-center gap-1.5'>
             <span className='min-w-0 truncate text-xs leading-[1.5] text-destructive' title={item.resolveError}>
@@ -241,7 +253,9 @@ function ProxiesPage() {
       case 'test': {
         if (snapshot.testing === item.id) return <span className='proxy-cell-inline flex items-center gap-1.5 text-[11.5px] text-muted-foreground'><Spinner />{t('测试中…')}</span>
         const last = item.lastTest
-        if (item.resolveError) {
+        // 没有监听端口的订阅节点不是「不可用」，而是「未就绪」（lazy listeners：
+        // 没被账号/服务线路引用就不分配端口）。红色「不可用」会让人以为节点坏了。
+        if (item.resolveError && !isPortlessSubscription(item)) {
           return <div className='proxy-cell-stack flex min-w-0 flex-col gap-0.5'>
             <span className='proxy-cell-line flex items-baseline gap-1.5'>
               <StatusDot variant='destructive' className='translate-y-[-1px]' />
@@ -422,6 +436,9 @@ function ProxiesPage() {
 
 function stateOf(item: ProxyPoolItem): string {
   if (item.enabled === false) return 'off'
+  // 无端口的订阅节点是 lazy listeners 的正常中间态（没被账号/服务线路引用），
+  // 归到「未就绪」而不是「失败」—— 后者会让人去查节点，实际只需去选中它。
+  if (isPortlessSubscription(item)) return 'wait'
   if (item.resolveError) return 'fail'
   if (!item.lastTest?.at) return 'none'
   return item.lastTest.success ? 'ok' : 'fail'
@@ -432,6 +449,7 @@ function statusOptions(rows: ProxyPoolItem[]): Array<{ value: string; label: str
     { value: 'all', label: t('全部'), count: rows.length },
     { value: 'ok', label: t('可用'), count: rows.filter(item => stateOf(item) === 'ok').length },
     { value: 'fail', label: t('失败'), count: rows.filter(item => stateOf(item) === 'fail').length },
+    { value: 'wait', label: t('未就绪'), count: rows.filter(item => stateOf(item) === 'wait').length },
     { value: 'none', label: t('未检测'), count: rows.filter(item => stateOf(item) === 'none').length },
     { value: 'off', label: t('已禁用'), count: rows.filter(item => stateOf(item) === 'off').length },
   ]

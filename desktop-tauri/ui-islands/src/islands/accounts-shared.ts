@@ -483,10 +483,60 @@ export type PoolItem = ProxyUsage & {
   port?: number | null
   resolved?: { protocol?: string; host?: string; port?: number | null; label?: string } | null
   resolveError?: string | null
+  /** 孤儿订阅节点：所属订阅已不存在（后端 pool_payload 标注） */
+  orphan?: boolean
+}
+
+/**
+ * 订阅节点还没有监听端口 —— lazy listeners 下的**正常状态**，不是解析失败。
+ *
+ * 端口在账号或服务线路引用并保存后由内核分配；无引用或重建尚未完成时没有
+ * 端口。下拉与网络代理页都按引用状态展示，不把这个中间态当成解析失败
+ * （后端对这类条目也会带一条 resolveError「监听端口尚未就绪」，照它画红会让
+ * 整页全红 —— 实测 125 个刚导入的订阅节点一个都不少，却全显示「不可用」）。
+ */
+export function isPortlessSubscription(item: PoolItem): boolean {
+  return item.source === 'subscription' && (item.port === null || item.port === undefined)
+}
+
+/**
+ * 内核装没装（池列表响应里的 `kernelInstalled`；`null` = 还不知道）。
+ * 由 proxy-pool-cache 在收到池列表时写入，读取方是所有拼下拉/列表文案的地方。
+ */
+let kernelInstalledCache: boolean | null = null
+export function setKernelInstalled(value: boolean | null): void {
+  kernelInstalledCache = value
+}
+export function kernelInstalled(): boolean | null {
+  return kernelInstalledCache
+}
+
+/**
+ * 没有监听端口的订阅节点怎么说 —— 按成因分开讲。
+ * 判据顺序就是「用户该先处理哪件事」的顺序：
+ *   · 内核没装 → 内核未安装
+ *   · 所属订阅已删（孤儿）→ 订阅已移除
+ *   · 本页禁用中 → 已禁用
+ *   · 有账号或服务线路引用、端口还没就位 → 端口准备中
+ *   · 没有任何引用 → 未被使用
+ */
+export function portlessSubscriptionLabel(
+  item: PoolItem,
+  installed: boolean | null = kernelInstalledCache,
+): string {
+  if (installed === false) return t('内核未安装')
+  if (item.orphan) return t('订阅已移除')
+  if (item.enabled === false) return t('已禁用')
+  if ((item.usedBy?.length ?? 0) > 0 || (item.usedByServices?.length ?? 0) > 0) return t('端口准备中')
+  return t('未被使用')
 }
 
 /** 代理统一展示实时解析出的协议地址，供列表与下拉核对。 */
 export function poolItemAddress(item: PoolItem): string {
+  // 没有端口不等于解析失败：按账号与服务线路的引用状态说明原因
+  if (isPortlessSubscription(item)) {
+    return portlessSubscriptionLabel(item)
+  }
   const proxy = item.resolved || item
   if (proxy.protocol && proxy.host && proxy.port) {
     const host = proxy.host.includes(':') && !proxy.host.startsWith('[') ? `[${proxy.host}]` : proxy.host
@@ -500,9 +550,10 @@ export function poolItemLabel(item: PoolItem): string {
   const usedCount = item.usedBy?.length ?? 0
   const parts = [
     item.source === 'clash' ? 'EasyClash' : '',
-    item.resolveError ? t('解析失败') : poolItemAddress(item),
+    // 无端口的订阅节点不走「解析失败」：它是 lazy listeners 的正常状态
+    item.resolveError && !isPortlessSubscription(item) ? t('解析失败') : poolItemAddress(item),
     usedCount > 0 ? t('{n} 个账号在用', { n: usedCount }) : '',
-    item.enabled === false ? t('已禁用') : '',
+    item.enabled === false && !isPortlessSubscription(item) ? t('已禁用') : '',
   ].filter(Boolean)
   return parts.length ? t('{name}（{parts}）', { name, parts: parts.join(' · ') }) : name
 }

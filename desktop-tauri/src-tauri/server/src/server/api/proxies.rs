@@ -152,16 +152,34 @@ fn pool_references(state: &ServerState) -> std::collections::HashMap<String, Vec
 fn pool_payload(state: &ServerState) -> Value {
     let references = pool_references(state);
     let service_references = proxy_pool::usage::service_references();
+    let live_subscriptions = crate::server::core::subscriptions::ids();
     let items: Vec<Value> = proxy_pool::list().into_iter().map(|mut item| {
         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
         let used = references.get(id).cloned().unwrap_or_default();
         let services: Vec<Value> = service_references.iter().filter(|(_, proxy_id)| id == proxy_id)
             .map(|(service, _)| Value::String((*service).to_string())).collect();
-        item["usedBy"] = json!(used);
-        item["usedByServices"] = json!(services);
+        // 孤儿订阅节点：所属订阅已不存在（订阅删了但镜像还在）。界面据此把它
+        // 归到「订阅已移除」而不混进「未被使用」，并允许手动删掉这条镜像。
+        let orphan = item.get("source").and_then(Value::as_str) == Some("subscription")
+            && item
+                .get("providerId")
+                .and_then(Value::as_str)
+                .map(|provider_id| !live_subscriptions.contains(provider_id))
+                .unwrap_or(true);
+        if let Some(object) = item.as_object_mut() {
+            object.insert("usedBy".to_string(), json!(used));
+            object.insert("usedByServices".to_string(), json!(services));
+            object.insert("orphan".to_string(), Value::Bool(orphan));
+        }
         item
     }).collect();
-    json!({ "items": items, "clash": crate::server::core::proxies::clash_proxy_options() })
+    json!({
+        "items": items,
+        "clash": crate::server::core::proxies::clash_proxy_options(),
+        // 内核装没装：订阅节点「没有端口」的首要成因就是它（没内核就没有监听器）。
+        // 前端据此区分「内核未安装」与「未被使用 / 端口准备中」。
+        "kernelInstalled": crate::server::core::sub_kernel::installed(),
+    })
 }
 
 pub async fn pool_list(state: &ServerState) -> Response {
