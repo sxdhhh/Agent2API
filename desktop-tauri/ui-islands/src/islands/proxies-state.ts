@@ -1,6 +1,7 @@
 import { t } from '../i18n'
 import { target as remoteTarget } from './desktop-connection'
 import { acceptProxyPool } from './proxy-pool-cache'
+import { setKernelInstalled } from './accounts-shared'
 import type { ProxyUsage } from '../../../ui-shared/proxy-usage'
 import type { ClashProxySnapshot } from '../../../ui-shared/clash-proxy'
 
@@ -48,6 +49,8 @@ export type ProxyPoolPayload = {
   clash?: ClashProxySnapshot
   changes?: number
   syncError?: string | null
+  /** 代理内核装没装（后端 pool_payload 带出；订阅节点无端口的首要成因） */
+  kernelInstalled?: boolean
   imported?: import('../../../ui-shared/proxy-import').ProxyImportReport
 }
 
@@ -269,6 +272,11 @@ export function accept(
   // 只有远程服务器（或本机网关）代理池同步到账号页共享缓存；本机切号代理池严格隔离。
   if (scope === 'server') {
     acceptProxyPool(payload.items)
+  }
+  // 内核装没装（池列表响应带的）：订阅节点「没有端口」时按它区分「内核未安装」与
+  // 「未被使用 / 端口准备中」—— 不写入的话它永远是 null，文案会一直落到最弱那一档
+  if (typeof payload.kernelInstalled === 'boolean') {
+    setKernelInstalled(payload.kernelInstalled)
   }
 }
 
