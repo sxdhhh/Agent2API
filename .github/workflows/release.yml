@@ -647,8 +647,11 @@ jobs:
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          # 用 PAT（SOURCE_RELEASE_TOKEN）而不是 GITHUB_TOKEN：GHCR 的
+          # `ghcr.io/sxdhhh/agent2api` 这个包可能由别的仓库建过，本仓库的
+          # GITHUB_TOKEN 对它没有写权限（实测 denied: permission_denied: write_package）。
+          username: sxdhhh
+          password: ${{ secrets.SOURCE_RELEASE_TOKEN }}
       - name: 解析镜像标签
         id: meta
         run: |
